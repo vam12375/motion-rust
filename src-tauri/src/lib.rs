@@ -122,6 +122,7 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         commands::assets::assets_list,
         commands::assets::assets_import,
         commands::assets::asset_thumbnail,
+        commands::assets::asset_waveform,
         commands::assets::asset_update,
         commands::assets::asset_delete,
         commands::timeline::timeline_load,

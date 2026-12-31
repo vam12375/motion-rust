@@ -10,6 +10,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/0004_gateway.sql"),
     include_str!("../../migrations/0005_canvas_node_link.sql"),
     include_str!("../../migrations/0006_canvas_library.sql"),
+    include_str!("../../migrations/0007_timeline_keyframes.sql"),
+    include_str!("../../migrations/0008_video_layers.sql"),
 ];
 
 pub fn run(conn: &mut Connection) -> AppResult<()> {
@@ -28,4 +30,33 @@ pub fn run(conn: &mut Connection) -> AppResult<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrades_v6_without_changing_existing_timeline_clips() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..6] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA user_version = 6;
+             INSERT INTO projects VALUES ('p', '旧项目', '16:9', '/tmp', 't', 't');
+             INSERT INTO timeline_clips (id, project_id, track, start_time, duration, text_content, created_at, updated_at)
+             VALUES ('sub', 'p', 'text', 0.5, 1.2, '原字幕', 't', 't');",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        run(&mut conn).unwrap();
+        let clips = crate::timeline::repository::load_clips(&conn, "p").unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].text_content.as_deref(), Some("原字幕"));
+        assert_eq!((clips[0].start_time, clips[0].duration), (0.5, 1.2));
+        assert!(clips[0].volume_keyframes.is_empty());
+        assert!(clips[0].opacity_keyframes.is_empty());
+        assert_eq!(clips[0].transform, Default::default());
+    }
 }

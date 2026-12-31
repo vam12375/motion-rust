@@ -5,7 +5,8 @@ use crate::AppState;
 use crate::assets::model::{Asset, UpdateAssetInput};
 use crate::assets::service;
 use crate::error::{AppError, AppResult};
-use crate::util::project_root;
+use crate::media::ffmpeg;
+use crate::util::{project_root, resolve_relative};
 
 #[tauri::command]
 pub async fn assets_list(
@@ -54,6 +55,21 @@ pub async fn asset_thumbnail(
         .db
         .call(move |conn| service::thumbnail_data_url(conn, &id))
         .await
+}
+
+#[tauri::command]
+pub async fn asset_waveform(state: State<'_, AppState>, id: String) -> AppResult<Vec<f32>> {
+    let path = state
+        .db
+        .call(move |conn| {
+            let row = crate::assets::repository::get(conn, &id)?;
+            let root = project_root(conn, &row.project_id)?;
+            resolve_relative(&root, &row.relative_path)
+        })
+        .await?;
+    tauri::async_runtime::spawn_blocking(move || ffmpeg::waveform(&path))
+        .await
+        .map_err(|err| AppError::Internal(format!("分析音频失败：{err}")))?
 }
 
 #[tauri::command]

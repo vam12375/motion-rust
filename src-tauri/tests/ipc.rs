@@ -243,3 +243,53 @@ fn canvas_storyboard_and_batch_commands_over_ipc() {
 
     fs::remove_dir_all(&temp).unwrap();
 }
+
+#[test]
+fn audio_waveform_and_timeline_keyframes_over_ipc() {
+    use motion_rust_lib::media::ffmpeg;
+    if !ffmpeg::ffmpeg_available() {
+        return;
+    }
+    let (app, temp) = build_app();
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let invoke = |cmd: &str, args: Value| -> Value {
+        get_ipc_response(&webview, request(cmd, args))
+            .unwrap()
+            .deserialize()
+            .unwrap()
+    };
+    let project = invoke(
+        "project_create",
+        json!({ "input": { "name": "音轨", "aspectRatio": "16:9" } }),
+    );
+    let id = &project["id"];
+    let path = temp.join("audio.wav");
+    ffmpeg::run_ffmpeg(&[
+        "-f".into(),
+        "lavfi".into(),
+        "-i".into(),
+        "anoisesrc=d=1:r=8000:seed=1".into(),
+        path.to_string_lossy().into_owned(),
+    ])
+    .unwrap();
+    let assets = invoke("assets_import", json!({ "projectId": id, "sourcePaths": [path] }));
+    let asset = &assets[0]["id"];
+    let waveform = invoke("asset_waveform", json!({ "id": asset }));
+    let peaks = waveform.as_array().unwrap();
+    assert_eq!(peaks.len(), 100);
+    assert!(peaks.iter().all(|p| (0.0..=1.0).contains(&p.as_f64().unwrap())));
+    let frames = json!([{ "time": 0.0, "value": 0.1 }, { "time": 0.8, "value": 1.0 }]);
+    let mut input = json!({ "projectId": id, "input": { "clips": [{
+        "id": "audio", "projectId": id, "assetId": asset, "track": "audio",
+        "duration": 1.0, "volumeKeyframes": frames
+    }] } });
+    let saved = invoke("timeline_save", input.clone());
+    assert_eq!(saved["clips"][0]["volumeKeyframes"], frames);
+    input["input"]["clips"][0]["volumeKeyframes"][1]["time"] = json!(2.0);
+    assert!(get_ipc_response(&webview, request("timeline_save", input)).is_err());
+    let restored = invoke("timeline_load", json!({ "projectId": id }));
+    assert_eq!(restored["clips"][0]["volumeKeyframes"], frames);
+    fs::remove_dir_all(temp).unwrap();
+}

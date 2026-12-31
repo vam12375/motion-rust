@@ -25,6 +25,7 @@ import type {
   QueueStatus,
 } from "./jobs";
 import type { Scene, SceneInput, Shot, ShotInput, Storyboard } from "./storyboard";
+import { TRANSITIONS, VIDEO_LAYERS, VIDEO_TRANSITIONS } from "./timeline";
 import type {
   ExportOptions,
   ExportRecord,
@@ -1724,13 +1725,36 @@ function saveTimeline(projectId: string, input: TimelineLoad): TimelineLoad {
       fail("片段时长需在 0.1–3600 秒之间");
     }
     if (!Number.isFinite(clip.trimStart) || clip.trimStart < 0) fail("片段裁切起点无效");
-    if (!["none", "fade"].includes(clip.transition)) fail(`不支持的转场：${clip.transition}`);
+    const transitions = clip.track === "video" ? VIDEO_TRANSITIONS : TRANSITIONS;
+    if (!transitions.some(({ value }) => value === clip.transition)) fail(`不支持的转场：${clip.transition}`);
     if (
       !Number.isFinite(clip.transitionDuration) ||
       clip.transitionDuration < 0 ||
       clip.transitionDuration > clip.duration
     ) {
       fail("转场时长无效");
+    }
+    const volume = clip.volumeKeyframes ?? [];
+    const opacity = clip.opacityKeyframes ?? [];
+    const videoLayer = clip.videoLayer ?? 0;
+    if (!Number.isInteger(videoLayer) || videoLayer < 0 || videoLayer >= VIDEO_LAYERS) fail("视频轨道编号无效");
+    const xKeyframes = clip.xKeyframes ?? [];
+    const yKeyframes = clip.yKeyframes ?? [];
+    const scaleKeyframes = clip.scaleKeyframes ?? [];
+    if ((clip.track === "text" && volume.length) || (clip.track !== "video" &&
+        (videoLayer || opacity.length || xKeyframes.length || yKeyframes.length || scaleKeyframes.length))) {
+      fail("该轨道不支持此关键帧属性");
+    }
+    for (const [frames, min, max] of [
+      [volume, 0, 1], [opacity, 0, 1], [xKeyframes, -1, 1], [yKeyframes, -1, 1], [scaleKeyframes, 0.1, 2],
+    ] as const) {
+      if (frames.length > 64) fail("每个属性最多支持 64 个关键帧");
+      let previous = -1;
+      for (const { time, value } of frames) {
+        if (!Number.isFinite(time) || time <= previous || time < 0 || time > clip.duration ||
+            !Number.isFinite(value) || value < min || value > max) fail("关键帧时间或数值无效");
+        previous = time;
+      }
     }
     if (clip.track === "text") {
       if (!clip.textContent || !clip.textContent.trim()) fail("文字片段内容不能为空");
@@ -1743,11 +1767,17 @@ function saveTimeline(projectId: string, input: TimelineLoad): TimelineLoad {
       projectId,
       assetId: clip.assetId ?? null,
       track: clip.track,
+      videoLayer,
+      xKeyframes: plain(xKeyframes),
+      yKeyframes: plain(yKeyframes),
+      scaleKeyframes: plain(scaleKeyframes),
       startTime: clip.startTime,
       duration: clip.duration,
       trimStart: clip.trimStart,
       transition: clip.transition,
       transitionDuration: clip.transitionDuration,
+      volumeKeyframes: volume.map(({ time, value }) => ({ time, value })),
+      opacityKeyframes: opacity.map(({ time, value }) => ({ time, value })),
       textContent: clip.textContent ?? null,
       label: clip.label ?? "",
       orderIndex: clip.orderIndex ?? 0,

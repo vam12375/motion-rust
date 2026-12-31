@@ -21,17 +21,22 @@ pub fn load_clips(conn: &Connection, project_id: &str) -> AppResult<Vec<Timeline
     let mut stmt = conn.prepare(
         "SELECT c.id, c.project_id, c.asset_id, c.track, c.start_time, c.duration, c.trim_start,
                 c.transition, c.transition_duration, c.text_content, c.label, c.order_index,
-                a.name, a.kind, a.relative_path, a.media_info
+                a.name, a.kind, a.relative_path, a.media_info, c.volume_keyframes, c.opacity_keyframes, c.video_transform
          FROM timeline_clips c
          LEFT JOIN assets a ON a.id = c.asset_id
          WHERE c.project_id = ?1
-         ORDER BY c.track ASC, c.start_time ASC, c.order_index ASC",
+         ORDER BY c.track ASC, c.start_time ASC, c.order_index ASC, c.rowid ASC",
     )?;
     let rows = stmt.query_map(params![project_id], |row| {
         let media_raw: Option<String> = row.get(15)?;
         let asset_duration = media_raw
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .and_then(|value| value["duration"].as_f64());
+        let read_frames = |index: usize| {
+            serde_json::from_str(&row.get::<_, String>(index)?).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(err))
+            })
+        };
         Ok(TimelineClip {
             id: row.get(0)?,
             project_id: row.get(1)?,
@@ -42,6 +47,11 @@ pub fn load_clips(conn: &Connection, project_id: &str) -> AppResult<Vec<Timeline
             trim_start: row.get(6)?,
             transition: row.get(7)?,
             transition_duration: row.get(8)?,
+            volume_keyframes: read_frames(16)?,
+            opacity_keyframes: read_frames(17)?,
+            transform: serde_json::from_str(&row.get::<_, String>(18)?).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(18, rusqlite::types::Type::Text, Box::new(err))
+            })?,
             text_content: row.get(9)?,
             label: row.get(10)?,
             order_index: row.get(11)?,
@@ -60,13 +70,12 @@ pub fn load_clips(conn: &Connection, project_id: &str) -> AppResult<Vec<Timeline
 }
 
 pub fn save_all(
-    conn: &mut Connection,
+    tx: &rusqlite::Transaction<'_>,
     project_id: &str,
     settings: &TimelineSettings,
     clips: &[TimelineClip],
 ) -> AppResult<()> {
     let now = now_iso();
-    let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO timeline_state (project_id, settings, updated_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(project_id) DO UPDATE SET settings = excluded.settings, updated_at = excluded.updated_at",
@@ -80,10 +89,10 @@ pub fn save_all(
         "DELETE FROM timeline_clips WHERE project_id = ?1",
         params![project_id],
     )?;
-    for (index, clip) in clips.iter().enumerate() {
+    for clip in clips {
         tx.execute(
-            "INSERT INTO timeline_clips (id, project_id, asset_id, track, start_time, duration, trim_start, transition, transition_duration, text_content, label, order_index, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+            "INSERT INTO timeline_clips (id, project_id, asset_id, track, start_time, duration, trim_start, transition, transition_duration, text_content, label, order_index, created_at, updated_at, opacity_keyframes, volume_keyframes, video_transform)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, ?15, ?16)",
             params![
                 clip.id,
                 project_id,
@@ -96,16 +105,17 @@ pub fn save_all(
                 clip.transition_duration,
                 clip.text_content,
                 clip.label,
-                if clip.order_index == 0 {
-                    index as i64
-                } else {
-                    clip.order_index
-                },
+                clip.order_index,
                 now,
+                serde_json::to_string(&clip.opacity_keyframes)
+                    .map_err(|err| AppError::Internal(err.to_string()))?,
+                serde_json::to_string(&clip.volume_keyframes)
+                    .map_err(|err| AppError::Internal(err.to_string()))?,
+                serde_json::to_string(&clip.transform)
+                    .map_err(|err| AppError::Internal(err.to_string()))?,
             ],
         )?;
     }
-    tx.commit()?;
     Ok(())
 }
 

@@ -46,6 +46,24 @@ impl Default for TimelineSettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Keyframe {
+    /// 相对于片段起始位置的秒数。
+    pub time: f64,
+    /// 音量和不透明度为 0–1，位置为相对画面的偏移（-1–1），缩放为 0.1–2 倍。
+    pub value: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VideoTransform {
+    /// 从 0 开始，数字大的叠在上方。
+    pub video_layer: u8,
+    pub x_keyframes: Vec<Keyframe>,
+    pub y_keyframes: Vec<Keyframe>,
+    pub scale_keyframes: Vec<Keyframe>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineClip {
@@ -65,6 +83,12 @@ pub struct TimelineClip {
     pub transition: String,
     #[serde(default = "default_transition_duration")]
     pub transition_duration: f64,
+    #[serde(default)]
+    pub volume_keyframes: Vec<Keyframe>,
+    #[serde(default)]
+    pub opacity_keyframes: Vec<Keyframe>,
+    #[serde(flatten)]
+    pub transform: VideoTransform,
     #[serde(default)]
     pub text_content: Option<String>,
     #[serde(default)]

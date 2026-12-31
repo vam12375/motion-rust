@@ -1,5 +1,6 @@
+use std::io::{BufReader, Read};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,8 +17,25 @@ pub struct MediaInfo {
     pub has_audio: bool,
 }
 
+/// 从 Finder 启动时 PATH 可能不包含 Homebrew，优先尊重用户 PATH 中的版本。
+fn media_command(name: &str) -> Command {
+    #[cfg(target_os = "macos")]
+    {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if !std::env::split_paths(&path).any(|dir| dir.join(name).is_file()) {
+            for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+                let binary = Path::new(dir).join(name);
+                if binary.is_file() {
+                    return Command::new(binary);
+                }
+            }
+        }
+    }
+    Command::new(name)
+}
+
 pub fn ffmpeg_available() -> bool {
-    Command::new("ffmpeg")
+    media_command("ffmpeg")
         .arg("-version")
         .output()
         .map(|out| out.status.success())
@@ -26,7 +44,7 @@ pub fn ffmpeg_available() -> bool {
 
 /// 返回 `ffmpeg -version` 的首行（不可用时返回 None）。
 pub fn ffmpeg_version() -> Option<String> {
-    let output = Command::new("ffmpeg").arg("-version").output().ok()?;
+    let output = media_command("ffmpeg").arg("-version").output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -40,7 +58,7 @@ pub fn ffmpeg_version() -> Option<String> {
 }
 
 pub fn ffprobe_available() -> bool {
-    Command::new("ffprobe")
+    media_command("ffprobe")
         .arg("-version")
         .output()
         .map(|out| out.status.success())
@@ -55,7 +73,7 @@ fn command_error(tool: &str, output: &std::process::Output) -> AppError {
 
 /// 使用 ffprobe 读取媒体信息。探测失败时返回错误；调用方可按需降级为空信息。
 pub fn probe_file(path: &Path) -> AppResult<MediaInfo> {
-    let output = Command::new("ffprobe")
+    let output = media_command("ffprobe")
         .args([
             "-v",
             "error",
@@ -124,6 +142,53 @@ fn parse_frame_rate(raw: &str) -> f64 {
     }
 }
 
+/// 每 10 毫秒取双声道绝对峰值。只保留包络，长素材也不需要载入整段 PCM。
+pub fn waveform(path: &Path) -> AppResult<Vec<f32>> {
+    let mut child = media_command("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:a:0", "-ac", "2", "-ar", "8000", "-f", "s16le", "-"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| AppError::Validation(format!("无法启动 ffmpeg：{err}")))?;
+    let peaks = read_peaks(BufReader::new(child.stdout.take().expect("piped stdout")));
+    if peaks.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let peaks = peaks?;
+    if !status.success() || peaks.is_empty() {
+        return Err(AppError::Validation("无法读取素材的音轨".into()));
+    }
+    Ok(peaks)
+}
+
+fn read_peaks(mut source: impl Read) -> std::io::Result<Vec<f32>> {
+    let mut peaks = Vec::new();
+    let mut block = [0u8; 80 * 2 * 2]; // 80 帧 × 双声道 × 16 位
+    loop {
+        let mut filled = 0;
+        while filled < block.len() {
+            let n = source.read(&mut block[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            break;
+        }
+        let peak = block[..filled]
+            .as_chunks::<2>().0.iter()
+            .map(|b| i16::from_le_bytes(*b).unsigned_abs())
+            .max()
+            .unwrap_or_default();
+        peaks.push(f32::from(peak) / 32768.0);
+    }
+    Ok(peaks)
+}
+
 /// 按画幅推导演示片段的输出分辨率。
 pub fn dimensions_for_ratio(aspect_ratio: &str) -> (u32, u32) {
     match aspect_ratio {
@@ -153,7 +218,7 @@ pub fn generate_sample_clip(
         std::fs::create_dir_all(parent)?;
     }
 
-    let output = Command::new("ffmpeg")
+    let output = media_command("ffmpeg")
         .args(["-y", "-hide_banner", "-loglevel", "error"])
         .args(["-f", "lavfi", "-i"])
         .arg(format!(
@@ -188,7 +253,7 @@ pub fn make_thumbnail(source: &Path, output: &Path, width: u32) -> AppResult<()>
     let mut last_error = None;
 
     for extra in attempts {
-        let output_result = Command::new("ffmpeg")
+        let output_result = media_command("ffmpeg")
             .args(["-y", "-hide_banner", "-loglevel", "error"])
             .args(extra)
             .arg("-i")
@@ -198,7 +263,10 @@ pub fn make_thumbnail(source: &Path, output: &Path, width: u32) -> AppResult<()>
             .output();
 
         match output_result {
-            Ok(result) if result.status.success() => return Ok(()),
+            // 对静态图片在 0.2 秒处取帧可能成功退出却未写文件，此时用首帧重试。
+            Ok(result) if result.status.success() && output.metadata().is_ok_and(|m| m.len() > 0) => {
+                return Ok(());
+            }
             Ok(result) => last_error = Some(command_error("ffmpeg", &result)),
             Err(err) => last_error = Some(AppError::Validation(format!("无法启动 ffmpeg：{err}"))),
         }
@@ -215,7 +283,7 @@ pub fn run_ffmpeg(args: &[String]) -> AppResult<()> {
         ));
     }
 
-    let result = Command::new("ffmpeg")
+    let result = media_command("ffmpeg")
         .args(["-y", "-hide_banner", "-loglevel", "error"])
         .args(args)
         .output()
@@ -230,6 +298,14 @@ pub fn run_ffmpeg(args: &[String]) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waveform_keeps_stereo_peaks_and_partial_last_block() {
+        let mut pcm = [0_u8; 644];
+        pcm[318..320].copy_from_slice(&i16::MIN.to_le_bytes());
+        pcm[640..642].copy_from_slice(&16384_i16.to_le_bytes());
+        assert_eq!(read_peaks(&pcm[..]).unwrap(), vec![1.0, 0.0, 0.5]);
+    }
 
     #[test]
     fn dimensions_match_known_ratios() {

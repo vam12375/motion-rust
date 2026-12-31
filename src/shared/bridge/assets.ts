@@ -41,6 +41,8 @@ export const assetsApi = {
     invoke<Asset>("asset_update", { id, input }),
   remove: (id: string) => invoke<void>("asset_delete", { id }),
   thumbnail: (id: string) => invoke<string | null>("asset_thumbnail", { id }),
+  /** 桌面端由 FFmpeg 流式解码，每秒 100 个峰值。 */
+  waveform: (id: string) => invoke<number[]>("asset_waveform", { id }),
 };
 
 const thumbnailCache = new Map<string, string | null>();
