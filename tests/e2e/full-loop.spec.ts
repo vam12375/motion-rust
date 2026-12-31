@@ -25,6 +25,8 @@ async function createProject(page: Page, name = "端到端测试项目") {
 }
 
 async function openSection(page: Page, label: string) {
+  const back = page.getByRole("button", { name: "返回画布库" });
+  if (await back.isVisible()) await back.click();
   await page.getByRole("button", { name: label, exact: true }).click();
 }
 
@@ -71,7 +73,7 @@ test.describe("浏览器 Mock 全流程", () => {
     await expect(page.getByRole("heading", { name: "任务中心" })).toBeVisible();
 
     // 等待 Mock 任务完成
-    await expect(page.getByText("已完成").first()).toBeVisible({ timeout: 15000 });
+    await expect(page.locator("tbody").getByText("已完成", { exact: true }).first()).toBeVisible({ timeout: 15000 });
 
     // 任务详情
     await page.getByRole("button", { name: "详情" }).first().click();
@@ -244,7 +246,7 @@ test.describe("浏览器 Mock 全流程", () => {
     await expect(page.getByText(/已提交 1 个视频任务/)).toBeVisible();
     await page.getByRole("button", { name: "查看任务 →" }).click();
     await expect(page.getByRole("heading", { name: "任务中心" })).toBeVisible();
-    await expect(page.getByText("已完成").first()).toBeVisible({ timeout: 15000 });
+    await expect(page.locator("tbody").getByText("已完成", { exact: true }).first()).toBeVisible({ timeout: 15000 });
 
     // 任务完成后结果回填到画布 videoGen 节点，两个生成节点都显示缩略图
     await openCanvas(page);
@@ -303,15 +305,19 @@ test.describe("浏览器 Mock 全流程", () => {
     await createProject(page, "画布库测试项目");
 
     // 新建项目后先进入画布库主页
-    await expect(page.getByText("CANVAS LIBRARY / 画布库")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "画布库", level: 1 })).toBeVisible();
     await expect(page.getByRole("button", { name: /^打开画布 画布 1/ })).toBeVisible();
 
     // 新建第二个画布后直接进入全屏画布（无顶部标题栏）
     await page.getByRole("button", { name: /新建画布/ }).click();
     await expect(page.getByRole("button", { name: "返回画布库" })).toBeVisible();
-    await expect(page.getByRole("heading", { name: "无限画布" })).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "画布库", level: 1 })).toHaveCount(0);
 
-    // 侧边栏折叠与展开
+    await expect(page.getByRole("navigation", { name: "项目工作区" })).toHaveCount(0);
+    await expect(page.getByText("退出画布")).toBeVisible();
+    expect((await page.locator("main").boundingBox())?.x).toBe(0);
+    await page.getByRole("button", { name: "返回画布库" }).click();
+    // 回到画布库后恢复侧边栏
     const collapse = page.getByRole("button", { name: "收起侧边栏" });
     await expect(collapse).toBeVisible();
     await collapse.click();
@@ -331,10 +337,9 @@ test.describe("浏览器 Mock 全流程", () => {
     expect(expandedWidth).toBeLessThan(240);
 
     // 返回画布库：两个画布都在
-    await page.getByRole("button", { name: "返回画布库" }).click();
     await expect(page.getByRole("button", { name: /^打开画布 画布 1/ })).toBeVisible();
     await expect(page.getByRole("button", { name: /^打开画布 画布 2/ })).toBeVisible();
-    await expect(page.getByText("CANVAS LIBRARY / 画布库")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "画布库", level: 1 })).toBeVisible();
   });
 
   test("设置页配置 Tokon 网关并测试四类能力", async ({ page }) => {
