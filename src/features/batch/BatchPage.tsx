@@ -1,130 +1,30 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useAppStore } from "../../app/store";
 import { batchApi, type BatchSummary, type BatchCreateInput } from "../../shared/bridge/batch";
-import { jobsApi, onJobsChanged, type ProviderInfo } from "../../shared/bridge/jobs";
+import { jobsApi, type ProviderInfo } from "../../shared/bridge/jobs";
 import { ASPECT_RATIOS } from "../../shared/bridge/types";
-import { errorMessage, formatDateTime } from "../../shared/format";
+import { errorMessage } from "../../shared/format";
 import { Button } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
 import { Field } from "../../shared/ui/Field";
 import { Select } from "../../shared/ui/Select";
-import {
-  BatchIcon,
-  PlayIcon,
-  PlusIcon,
-  RefreshIcon,
-  TrashIcon,
-  XIcon,
-} from "../../shared/ui/icons";
-import { StatusBadge } from "../../shared/ui/StatusBadge";
+import { BatchIcon, StoryboardIcon, PlusIcon, RefreshIcon, XIcon } from "../../shared/ui/icons";
+import { useJobUpdates } from "../jobs/useJobUpdates";
+import { Feedback, ListPlaceholder } from "../jobs/ProductionUI";
+import { BatchCard } from "./BatchCard";
 
 interface PromptLineDraft {
   id: string;
   prompt: string;
-  copies: number;
+  copies: string;
 }
 
 function newLine(): PromptLineDraft {
   return {
     id: `line-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
     prompt: "",
-    copies: 1,
+    copies: "1",
   };
-}
-
-function BatchCard({
-  batch,
-  onOpenJobs,
-  onRetry,
-  onCancel,
-  onDelete,
-}: {
-  batch: BatchSummary;
-  onOpenJobs: () => void;
-  onRetry: () => void;
-  onCancel: () => void;
-  onDelete: () => void;
-}) {
-  const counts = batch.counts;
-  const total = Math.max(
-    1,
-    counts.queued + counts.active + counts.succeeded + counts.failed + counts.canceled,
-  );
-  const segments = [
-    { key: "succeeded", value: counts.succeeded, color: "bg-success" },
-    { key: "active", value: counts.active, color: "bg-accent" },
-    { key: "failed", value: counts.failed, color: "bg-danger" },
-    { key: "canceled", value: counts.canceled, color: "bg-fg-subtle/50" },
-    { key: "queued", value: counts.queued, color: "bg-line-strong" },
-  ];
-  const status =
-    counts.active > 0
-      ? "running"
-      : counts.queued > 0
-        ? "queued"
-        : counts.failed > 0 && counts.succeeded === 0 && counts.canceled === 0
-          ? "failed"
-          : "done";
-
-  return (
-    <article className="rounded-2xl border border-line bg-panel p-5">
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <h3 className="truncate text-sm font-semibold text-fg">{batch.name}</h3>
-          <p className="meta-text num mt-1 truncate text-fg-subtle">
-            {batch.model} · {batch.totalJobs} 个任务 · {formatDateTime(batch.createdAt)}
-          </p>
-        </div>
-        <StatusBadge status={status} />
-      </div>
-
-      <div className="mt-4 flex h-1.5 w-full overflow-hidden rounded-full bg-base">
-        {segments.map((segment) => (
-          <span
-            key={segment.key}
-            className={`${segment.color} h-full transition-[width] duration-500`}
-            style={{ width: `${(segment.value / total) * 100}%` }}
-          />
-        ))}
-      </div>
-
-      <div className="meta-text num mt-3 flex flex-wrap gap-x-4 gap-y-1 text-fg-subtle">
-        <span>成功 {counts.succeeded}</span>
-        <span>进行中 {counts.active}</span>
-        <span>排队 {counts.queued}</span>
-        <span>失败 {counts.failed}</span>
-        <span>取消 {counts.canceled}</span>
-        {batch.estimatedCost > 0 ? <span>预计 ${batch.estimatedCost.toFixed(2)}</span> : null}
-      </div>
-
-      <div className="mt-4 flex flex-wrap items-center gap-1.5 border-t border-line pt-3.5">
-        <Button variant="secondary" size="sm" onClick={onOpenJobs}>
-          <PlayIcon className="h-3 w-3" />
-          查看任务
-        </Button>
-        {counts.failed > 0 ? (
-          <Button variant="ghost" size="sm" onClick={onRetry}>
-            <RefreshIcon className="h-3.5 w-3.5" />
-            重试失败
-          </Button>
-        ) : null}
-        {counts.queued + counts.active > 0 ? (
-          <Button variant="ghost" size="sm" onClick={onCancel}>
-            <XIcon className="h-3.5 w-3.5" />
-            取消批次
-          </Button>
-        ) : null}
-        <button
-          type="button"
-          aria-label="删除批次"
-          onClick={onDelete}
-          className="ml-auto cursor-pointer rounded-full p-1.5 text-fg-subtle transition-colors hover:bg-elevated hover:text-danger"
-        >
-          <TrashIcon className="h-3.5 w-3.5" />
-        </button>
-      </div>
-    </article>
-  );
 }
 
 export function BatchPage() {
@@ -136,9 +36,16 @@ export function BatchPage() {
   const [batches, setBatches] = useState<BatchSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<Pick<BatchSummary, "id" | "name" | "totalJobs"> | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [deleting, setDeleting] = useState<BatchSummary | null>(null);
+  const [action, setAction] = useState<{
+    kind: "delete" | "retry" | "cancel";
+    batch: BatchSummary;
+  } | null>(null);
+  const [changingBatch, setChangingBatch] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const nameRef = useRef<HTMLInputElement>(null);
+  const formRef = useRef<HTMLDivElement>(null);
 
   // 表单状态
   const [name, setName] = useState("");
@@ -164,8 +71,6 @@ export function BatchPage() {
 
   useEffect(() => {
     let disposed = false;
-    let unlisten: (() => void) | null = null;
-    let reloadTimer: number | null = null;
     setLoading(true);
     Promise.all([
       jobsApi.providers().catch(() => [] as ProviderInfo[]),
@@ -179,39 +84,23 @@ export function BatchPage() {
       setBatches(batchList);
       setLoading(false);
     });
-    onJobsChanged((payload) => {
-      if (payload.projectId !== projectId) return;
-      if (reloadTimer !== null) return;
-      reloadTimer = window.setTimeout(() => {
-        reloadTimer = null;
-        if (!disposed) void reloadBatches();
-      }, 250);
-    })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
     return () => {
       disposed = true;
-      if (reloadTimer !== null) window.clearTimeout(reloadTimer);
-      if (unlisten) unlisten();
     };
-  }, [projectId, reloadBatches]);
+  }, [projectId]);
+
+  useJobUpdates(projectId, reloadBatches);
 
   const models = useMemo(
     () => providers.flatMap((provider) => provider.models.map((item) => ({ provider, model: item }))),
     [providers],
   );
   const selectedModelEntry =
-    models.find((entry) => entry.provider.id === providerId && entry.model.id === model) ??
-    models[0];
+    models.find((entry) => entry.provider.id === providerId && entry.model.id === model) ?? models[0];
 
   useEffect(() => {
     if (models.length === 0) return;
-    const exists = models.some(
-      (entry) => entry.provider.id === providerId && entry.model.id === model,
-    );
+    const exists = models.some((entry) => entry.provider.id === providerId && entry.model.id === model);
     if (!exists) {
       setProviderId(models[0].provider.id);
       setModel(models[0].model.id);
@@ -220,13 +109,22 @@ export function BatchPage() {
   const durations = selectedModelEntry?.model.durations ?? [3, 5, 8, 10];
   const ratios = selectedModelEntry?.model.aspectRatios ?? [...ASPECT_RATIOS];
 
+  useEffect(() => {
+    if (!selectedModelEntry) return;
+    const { durations, aspectRatios } = selectedModelEntry.model;
+    if (durations.length && !durations.includes(durationSeconds)) setDurationSeconds(durations[0]);
+    if (aspectRatios.length && !aspectRatios.includes(aspectRatio)) setAspectRatio(aspectRatios[0]);
+  }, [selectedModelEntry, durationSeconds, aspectRatio]);
+
   const activeLines = lines.filter((line) => line.prompt.trim().length > 0);
-  const expandedCount = activeLines.reduce(
-    (sum, line) => sum + Math.max(1, Math.min(20, Math.floor(line.copies) || 1)),
-    0,
+  const invalidCopies = activeLines.some(
+    ({ copies }) => !Number.isInteger(Number(copies)) || Number(copies) < 1 || Number(copies) > 20,
   );
-  const maxJobsNumber = Number.parseInt(maxJobs, 10);
-  const hasMaxJobs = Number.isFinite(maxJobsNumber) && maxJobsNumber > 0;
+  const expandedCount = invalidCopies
+    ? 0
+    : activeLines.reduce((sum, line) => sum + Number(line.copies), 0);
+  const maxJobsNumber = Number(maxJobs);
+  const hasMaxJobs = Number.isInteger(maxJobsNumber) && maxJobsNumber > 0 && maxJobsNumber <= 500;
   const plannedJobs = hasMaxJobs ? Math.min(expandedCount, maxJobsNumber) : expandedCount;
   const price = selectedModelEntry?.model.pricePerJob;
   const estimatedCost = price === null || price === undefined ? null : price * plannedJobs;
@@ -235,7 +133,27 @@ export function BatchPage() {
     estimatedCost !== null &&
     Number.isFinite(costLimitNumber) &&
     costLimitNumber >= 0 &&
-    estimatedCost > costLimitNumber;
+    estimatedCost > costLimitNumber + 1e-9;
+
+  const validation = invalidCopies
+    ? "每行生成份数需为 1 到 20 之间的整数。"
+    : maxJobs !== "" && !hasMaxJobs
+      ? "每批最大任务数需为 1 到 500 之间的整数。"
+      : plannedJobs > 500
+        ? "单批最多 500 个任务，请减少份数或设置任务数上限。"
+        : costLimit !== "" && (!Number.isFinite(costLimitNumber) || costLimitNumber < 0)
+          ? "花费上限不能小于 0。"
+          : costExceeded
+            ? "预计花费超过上限，请调整后再提交。"
+            : null;
+
+  // 预览提醒会改变可滚动区域的高度，保持当前编辑的输入框可见。
+  const truncated = hasMaxJobs && expandedCount > plannedJobs;
+  const unknownPrice = costLimit !== "" && estimatedCost === null;
+  useLayoutEffect(() => {
+    const field = document.activeElement;
+    if (field && formRef.current?.contains(field)) field.scrollIntoView({ block: "nearest" });
+  }, [validation, truncated, unknownPrice]);
 
   const resetForm = () => {
     setName("");
@@ -247,6 +165,7 @@ export function BatchPage() {
   const submit = async () => {
     const trimmed = name.trim();
     if (!trimmed) {
+      nameRef.current?.focus();
       setError("请输入批次名称");
       return;
     }
@@ -258,396 +177,380 @@ export function BatchPage() {
       setError("尚未配置模型服务商：请先在「设置 → 模型连接」填写 Base URL、API Key 与视频模型");
       return;
     }
-    if (costExceeded) {
-      setError("预计花费超过本批花费上限，请调整后重试");
-      return;
-    }
+    if (validation) return;
     const input: BatchCreateInput = {
       name: trimmed,
       providerId,
       model,
       promptLines: activeLines.map((line) => ({
         prompt: line.prompt.trim(),
-        copies: Math.max(1, Math.min(20, Math.floor(line.copies) || 1)),
+        copies: Number(line.copies),
       })),
       params: { durationSeconds, aspectRatio },
       maxJobs: hasMaxJobs ? maxJobsNumber : null,
       costLimit: Number.isFinite(costLimitNumber) && costLimitNumber >= 0 ? costLimitNumber : null,
     };
     setSubmitting(true);
+    setNotice(null);
     setError(null);
     try {
       const detail = await batchApi.create(projectId, input);
-      setNotice(`批次「${detail.name}」已创建，共 ${detail.totalJobs} 个任务，已进入队列。`);
+      setNotice({ id: detail.id, name: detail.name, totalJobs: detail.totalJobs });
       resetForm();
       await reloadBatches();
     } catch (err) {
       setError(errorMessage(err));
     } finally {
+      formRef.current?.scrollTo({ top: 0 });
       setSubmitting(false);
     }
   };
 
-  const retryBatch = async (batch: BatchSummary) => {
+  const closeAction = () => {
+    setActionError(null);
+    setAction(null);
+  };
+
+  const confirmAction = async () => {
+    if (!action || changingBatch) return;
+    setChangingBatch(true);
     try {
-      await batchApi.retryFailed(batch.id);
+      if (action.kind === "retry") await batchApi.retryFailed(action.batch.id);
+      else if (action.kind === "cancel") await batchApi.cancel(action.batch.id);
+      else {
+        await batchApi.remove(action.batch.id);
+        if (notice?.id === action.batch.id) setNotice(null);
+      }
+      closeAction();
       await reloadBatches();
     } catch (err) {
-      setError(errorMessage(err));
+      setActionError(errorMessage(err));
+    } finally {
+      setChangingBatch(false);
     }
   };
 
-  const cancelBatch = async (batch: BatchSummary) => {
-    try {
-      await batchApi.cancel(batch.id);
-      await reloadBatches();
-    } catch (err) {
-      setError(errorMessage(err));
-    }
-  };
-
-  const confirmDelete = async () => {
-    if (!deleting) return;
-    try {
-      await batchApi.remove(deleting.id);
-      setDeleting(null);
-      await reloadBatches();
-    } catch (err) {
-      setError(errorMessage(err));
-      setDeleting(null);
-    }
-  };
+  const actionLabel =
+    action?.kind === "delete" ? "删除批次" : action?.kind === "cancel" ? "取消批次" : "重试任务";
 
   return (
-    <div className="mx-auto max-w-[1180px] px-8 py-8">
-      <div className="flex items-end justify-between gap-4 border-b border-line pb-6">
-        <div>
-          <div className="eyebrow">Batch</div>
-          <h2 className="mt-3 font-display text-5xl italic leading-none tracking-tight text-fg">
-            Batch
-          </h2>
-          <p className="mt-3 max-w-xl text-sm text-fg-muted">
-            组合多行提示词与生成份数，提交前预览展开数量与预计花费，再确认入队。
-          </p>
-        </div>
-        <Button variant="secondary" size="sm" onClick={() => setSection("storyboard")}>
-          从分镜创建
-        </Button>
-      </div>
-
-      {error ? (
+    <div className="mx-auto grid max-w-[1480px] grid-cols-[minmax(0,1.34fr)_minmax(320px,1fr)] items-start gap-4 px-5 py-6 xl:gap-5 xl:px-7">
+      <section className="flex max-h-[calc(100dvh-108px)] min-w-0 flex-col rounded-xl border border-line bg-panel">
+        <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-line px-4 xl:px-5">
+          <h2 className="text-[15px] font-semibold text-fg">新建批次</h2>
+          <Button variant="ghost" size="sm" onClick={() => setSection("storyboard")}>
+            <StoryboardIcon className="size-4" /> 从分镜创建
+          </Button>
+        </header>
         <div
-          role="alert"
-          className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-danger/40 bg-danger/10 px-4 py-2.5 text-xs text-danger"
+          ref={formRef}
+          className="min-h-0 scroll-py-3 space-y-4 overflow-y-auto overscroll-contain p-4 xl:p-5"
         >
-          <span>{error}</span>
-          <button
-            type="button"
-            aria-label="关闭错误提示"
-            className="cursor-pointer rounded-full p-0.5 opacity-70 transition-opacity hover:opacity-100"
-            onClick={() => setError(null)}
+          {error && <Feedback message={error} onDismiss={() => setError(null)} />}
+          {notice && (
+            <Feedback
+              message={
+                "批次「" + notice.name + "」已创建，共 " + notice.totalJobs + " 个任务，已进入队列。"
+              }
+              onDismiss={() => setNotice(null)}
+              success
+            >
+              <button
+                type="button"
+                className="shrink-0 cursor-pointer underline underline-offset-2"
+                onClick={() => setSection("jobs", notice.id)}
+              >
+                查看任务
+              </button>
+            </Feedback>
+          )}
+          {!loading && !selectedModelEntry && (
+            <div className="flex items-center justify-between gap-3 rounded-lg bg-base p-2.5 text-xs text-fg-muted">
+              尚未配置视频模型
+              <Button size="sm" onClick={() => setSection("settings")}>
+                前往设置
+              </Button>
+            </div>
+          )}
+          <Field
+            label="批次名称"
+            hint={
+              selectedModelEntry
+                ? selectedModelEntry.provider.isMock
+                  ? "离线演示"
+                  : "真实调用，可能产生费用"
+                : undefined
+            }
           >
-            <XIcon className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      ) : null}
-      {notice ? (
-        <div
-          role="status"
-          className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-success/40 bg-success/10 px-4 py-2.5 text-xs text-success"
-        >
-          <span>{notice}</span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              className="cursor-pointer underline underline-offset-2"
-              onClick={() => setSection("jobs")}
-            >
-              查看任务
-            </button>
-            <button
-              type="button"
-              aria-label="关闭提示"
-              className="cursor-pointer rounded-full p-0.5 opacity-70 transition-opacity hover:opacity-100"
-              onClick={() => setNotice(null)}
-            >
-              <XIcon className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
-      ) : null}
+            <input
+              ref={nameRef}
+              maxLength={120}
+              className="input"
+              value={name}
+              placeholder="例如：第一幕 · 夜景镜头"
+              onChange={(event) => setName(event.target.value)}
+            />
+          </Field>
 
-      <div className="mt-6 grid grid-cols-1 items-start gap-6 lg:grid-cols-[1.02fr_0.98fr]">
-        {/* 新建批次 */}
-        <section className="rounded-2xl border border-line bg-panel p-6">
-          <div className="flex items-baseline justify-between gap-3">
-            <h3 className="text-sm font-semibold tracking-tight text-fg">新建批次</h3>
-            <span className="meta-text truncate text-fg-subtle">
-              {selectedModelEntry
-                ? `${selectedModelEntry.provider.displayName} · ${selectedModelEntry.provider.isMock ? "离线演示" : "真实调用"}`
-                : "尚未配置服务商"}
-            </span>
-          </div>
-
-          <div className="mt-6 space-y-5">
-            <Field label="批次名称">
-              <input
-                className="input"
-                value={name}
-                placeholder="例如：第一幕 · 夜景镜头"
-                onChange={(event) => setName(event.target.value)}
+          <div className="grid grid-cols-[minmax(0,1fr)_minmax(180px,42%)] gap-3">
+            <Field label="服务商 / 模型">
+              <Select
+                aria-label="服务商 / 模型"
+                value={models.length === 0 ? "" : `${providerId}::${model}`}
+                disabled={!selectedModelEntry}
+                placeholder="请先在「设置」配置模型服务商"
+                options={models.map((entry) => ({
+                  value: `${entry.provider.id}::${entry.model.id}`,
+                  label: entry.model.label,
+                  description: entry.provider.displayName,
+                }))}
+                onChange={(next) => {
+                  const match = models.find(
+                    ({ provider, model }) => provider.id + "::" + model.id === next,
+                  );
+                  if (!match) return;
+                  setProviderId(match.provider.id);
+                  setModel(match.model.id);
+                }}
               />
             </Field>
-
-            <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-3">
-              <Field label="服务商 / 模型">
+            <div className="grid grid-cols-2 gap-3">
+              <Field label="时长">
                 <Select
-                  aria-label="服务商 / 模型"
-                  value={models.length === 0 ? "" : `${providerId}::${model}`}
-                  placeholder="请先在「设置」配置模型服务商"
-                  options={models.map((entry) => ({
-                    value: `${entry.provider.id}::${entry.model.id}`,
-                    label: entry.model.label,
-                    description: entry.provider.displayName,
+                  aria-label="时长"
+                  value={String(durationSeconds)}
+                  options={durations.map((value) => ({
+                    value: String(value),
+                    label: `${value}s`,
                   }))}
-                  onChange={(next) => {
-                    const [nextProvider, nextModel] = next.split("::");
-                    if (!nextProvider || !nextModel) return;
-                    setProviderId(nextProvider);
-                    setModel(nextModel);
-                  }}
+                  onChange={(next) => setDurationSeconds(Number(next))}
                 />
               </Field>
-              <div className="grid grid-cols-2 gap-3">
-                <Field label="时长">
-                  <Select
-                    aria-label="时长"
-                    value={String(durationSeconds)}
-                    options={durations.map((value) => ({
-                      value: String(value),
-                      label: `${value}s`,
-                    }))}
-                    onChange={(next) => setDurationSeconds(Number(next))}
-                  />
-                </Field>
-                <Field label="画幅">
-                  <Select
-                    aria-label="画幅"
-                    value={aspectRatio}
-                    options={ratios.map((ratio) => ({
-                      value: ratio,
-                      label: ratio,
-                    }))}
-                    onChange={setAspectRatio}
-                  />
-                </Field>
-              </div>
+              <Field label="画幅">
+                <Select
+                  aria-label="画幅"
+                  value={aspectRatio}
+                  options={ratios.map((ratio) => ({
+                    value: ratio,
+                    label: ratio,
+                  }))}
+                  onChange={setAspectRatio}
+                />
+              </Field>
             </div>
+          </div>
 
-            <div>
-              <div className="flex items-baseline justify-between gap-2">
-                <span className="field-label">提示词行 × 生成份数</span>
-                <span className="field-hint font-mono">
-                  {activeLines.length} 行 · 展开 {expandedCount}
-                </span>
-              </div>
-              <div className="mt-2 grid grid-cols-[20px_minmax(0,1fr)_68px_28px] items-start gap-2">
-                {lines.map((line, index) => (
-                  <Fragment key={line.id}>
-                    <span className="num mt-[13px] font-mono text-[11px] leading-none text-fg-subtle">
-                      {String(index + 1).padStart(2, "0")}
-                    </span>
-                    <textarea
-                      className="textarea min-h-10"
-                      rows={1}
-                      value={line.prompt}
-                      aria-label={`提示词 ${index + 1}`}
-                      placeholder="输入提示词，例如：夜晚霓虹街道…"
-                      onChange={(event) =>
-                        setLines((current) =>
-                          current.map((item) =>
-                            item.id === line.id ? { ...item, prompt: event.target.value } : item,
-                          ),
-                        )
-                      }
-                    />
-                    <input
-                      type="number"
-                      min={1}
-                      max={20}
-                      className="input text-center"
-                      value={line.copies}
-                      title="生成份数"
-                      aria-label="生成份数"
-                      onChange={(event) =>
-                        setLines((current) =>
-                          current.map((item) =>
-                            item.id === line.id
-                              ? { ...item, copies: Number(event.target.value) || 1 }
-                              : item,
-                          ),
-                        )
-                      }
-                    />
-                    <button
-                      type="button"
-                      aria-label="删除提示词行"
-                      disabled={lines.length === 1}
-                      onClick={() =>
-                        setLines((current) => current.filter((item) => item.id !== line.id))
-                      }
-                      className="mt-[6px] flex h-7 w-7 cursor-pointer items-center justify-center justify-self-center rounded-full text-fg-subtle transition-colors hover:bg-elevated hover:text-danger disabled:cursor-not-allowed disabled:opacity-30"
-                    >
-                      <XIcon className="h-3.5 w-3.5" />
-                    </button>
-                  </Fragment>
-                ))}
-              </div>
+          <div className="border-t border-line pt-4">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="field-label">提示词行 × 生成份数</span>
+              <span className="num text-xs text-fg-subtle">每行 1–20 份</span>
+            </div>
+            <div className="grid grid-cols-[20px_minmax(0,1fr)_58px_30px] items-start gap-2">
+              {lines.map((line, index) => (
+                <Fragment key={line.id}>
+                  <span className="meta-text mt-2.5 text-fg-subtle">
+                    {String(index + 1).padStart(2, "0")}
+                  </span>
+                  <textarea
+                    className="textarea"
+                    rows={2}
+                    value={line.prompt}
+                    aria-label={"提示词 " + (index + 1)}
+                    placeholder="输入提示词，例如：夜晚霓虹街道…"
+                    onChange={(event) => {
+                      const prompt = event.target.value;
+                      setLines((current) =>
+                        current.map((item) => (item.id === line.id ? { ...item, prompt } : item)),
+                      );
+                    }}
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    className="input num px-1 text-center"
+                    value={line.copies}
+                    title="生成份数"
+                    aria-label="生成份数"
+                    onChange={(event) => {
+                      const copies = event.target.value;
+                      setLines((current) =>
+                        current.map((item) => (item.id === line.id ? { ...item, copies } : item)),
+                      );
+                    }}
+                  />
+                  <button
+                    type="button"
+                    aria-label="删除提示词行"
+                    title="删除提示词行"
+                    disabled={lines.length === 1}
+                    onClick={() => setLines((current) => current.filter((item) => item.id !== line.id))}
+                    className="icon-button mt-0.5 hover:bg-danger/10 hover:text-danger"
+                  >
+                    <XIcon className="size-4" />
+                  </button>
+                </Fragment>
+              ))}
+            </div>
+            <div className="mt-2 flex items-center justify-between gap-2">
               <Button
                 variant="ghost"
                 size="sm"
-                className="mt-2 -ml-3"
-                onClick={() => setLines((current) => [...current, newLine()])}
+                className="-ml-2"
+                disabled={lines.length >= 200}
+                onClick={() => {
+                  setLines((current) => [...current, newLine()]);
+                  window.requestAnimationFrame(() => {
+                    const prompts = formRef.current?.querySelectorAll("textarea");
+                    prompts?.[prompts.length - 1]?.focus();
+                  });
+                }}
               >
-                <PlusIcon className="h-3.5 w-3.5" />
-                添加提示词行
+                <PlusIcon className="size-3.5" /> 添加提示词行
               </Button>
+              <span className="num text-xs text-fg-subtle">已填写 {activeLines.length} / 200 行</span>
             </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <Field label="每批最大任务数" hint="可选">
-                <input
-                  type="number"
-                  min={1}
-                  max={500}
-                  className="input"
-                  value={maxJobs}
-                  placeholder="默认不超过 500"
-                  onChange={(event) => setMaxJobs(event.target.value)}
-                />
-              </Field>
-              <Field label="花费上限 USD" hint="可选">
-                <input
-                  type="number"
-                  min={0}
-                  step="0.01"
-                  className="input"
-                  value={costLimit}
-                  placeholder="例如 5.00"
-                  onChange={(event) => setCostLimit(event.target.value)}
-                />
-              </Field>
-            </div>
-
-            <div className="rounded-xl border border-line bg-base/60 p-4">
-              <div className="eyebrow">Expansion preview / 展开预览</div>
-              <div className="mt-4 grid grid-cols-3 items-end gap-3">
-                <div>
-                  <div className="font-display text-4xl leading-none text-fg">
-                    {String(plannedJobs).padStart(2, "0")}
-                  </div>
-                  <div className="meta-text mt-1.5 text-fg-subtle">
-                    将创建任务
-                    {hasMaxJobs && expandedCount > plannedJobs
-                      ? `（已按上限截断，原 ${expandedCount}）`
-                      : ""}
-                  </div>
-                </div>
-                <div>
-                  <div className="font-display text-4xl leading-none text-fg">
-                    {estimatedCost === null ? "—" : `$${estimatedCost.toFixed(2)}`}
-                  </div>
-                  <div className="meta-text mt-1.5 text-fg-subtle">预计花费</div>
-                </div>
-                <div className="text-right">
-                  <div className="font-mono text-[11px] text-fg-muted">
-                    {selectedModelEntry?.model.label ?? model}
-                  </div>
-                  <div className="meta-text num mt-1 text-fg-subtle">
-                    {durationSeconds}s · {aspectRatio}
-                  </div>
-                </div>
-              </div>
-              {costExceeded ? (
-                <p className="mt-3 text-[11px] text-danger">
-                  预计花费超过花费上限 ${costLimitNumber.toFixed(2)}，请调整后提交。
-                </p>
-              ) : null}
-            </div>
-
-            <Button
-              variant="primary"
-              className="w-full"
-              onClick={() => void submit()}
-              disabled={submitting || plannedJobs === 0 || !selectedModelEntry}
-            >
-              <BatchIcon className="h-4 w-4" />
-              {submitting
-                ? "创建中…"
-                : plannedJobs > 0
-                  ? `创建批次并加入队列（${plannedJobs} 个任务）`
-                  : "填写提示词后创建批次"}
-            </Button>
           </div>
-        </section>
 
-        {/* 批次记录 */}
-        <section className="space-y-3">
-          <div className="flex items-center justify-between px-1">
-            <h3 className="text-sm font-semibold tracking-tight text-fg">批次记录</h3>
-            <button
-              type="button"
-              onClick={() => void reloadBatches()}
-              className="flex cursor-pointer items-center gap-1.5 rounded-full px-2 py-1 text-[11px] text-fg-subtle transition-colors hover:bg-elevated hover:text-fg"
-            >
-              <RefreshIcon className="h-3 w-3" />
-              刷新
-            </button>
+          <div className="grid grid-cols-2 gap-3 border-t border-line pt-4">
+            <Field label="每批最大任务数" hint="可选">
+              <input
+                type="number"
+                min={1}
+                max={500}
+                className="input"
+                value={maxJobs}
+                placeholder="默认不超过 500"
+                onChange={(event) => setMaxJobs(event.target.value)}
+              />
+            </Field>
+            <Field label="花费上限 USD" hint="可选">
+              <input
+                type="number"
+                min={0}
+                step="0.01"
+                className="input"
+                value={costLimit}
+                placeholder="例如 5.00"
+                onChange={(event) => setCostLimit(event.target.value)}
+              />
+            </Field>
           </div>
-          {loading ? (
-            <div className="rounded-2xl border border-line bg-panel px-6 py-12 text-center text-xs text-fg-subtle">
-              正在载入批次…
-            </div>
-          ) : batches.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-line-strong px-6 py-12 text-center">
-              <BatchIcon className="mx-auto h-5 w-5 text-fg-subtle" />
-              <p className="mt-3 text-xs text-fg-muted">
-                还没有批次。在左侧组合提示词创建第一个批次，或到「分镜」勾选镜头提交。
-              </p>
-            </div>
-          ) : (
-            batches.map((batch) => (
+        </div>
+
+        <footer className="shrink-0 space-y-3 rounded-b-xl border-t border-line bg-base/45 p-4 xl:px-5">
+          <div
+            aria-live="polite"
+            className="num flex items-center justify-between gap-3 text-xs text-fg-muted"
+          >
+            <span>
+              将创建 <strong className="mx-1 text-base font-semibold text-fg">{plannedJobs}</strong>{" "}
+              个任务
+            </span>
+            <span>
+              预计花费
+              <strong className="ml-2 text-base font-semibold text-fg">
+                {estimatedCost === null ? "—" : "$" + estimatedCost.toFixed(2)}
+              </strong>
+            </span>
+          </div>
+          {truncated && (
+            <p className="text-xs text-fg-muted">
+              共展开 {expandedCount} 个任务，按上限只提交前 {plannedJobs} 个。
+            </p>
+          )}
+          {unknownPrice && (
+            <p className="text-xs leading-5 text-fg-muted">
+              服务商未提供单价，无法按预估费用限制提交。实际费用以服务商账单为准。
+            </p>
+          )}
+          {validation && <Feedback message={validation} />}
+          <Button
+            variant="primary"
+            className="w-full"
+            onClick={() => void submit()}
+            disabled={submitting || plannedJobs === 0 || !selectedModelEntry || !!validation}
+          >
+            <BatchIcon className="size-4" />
+            {submitting
+              ? "创建中…"
+              : plannedJobs > 0
+                ? "创建批次并加入队列（" + plannedJobs + " 个任务）"
+                : "填写提示词后创建批次"}
+          </Button>
+        </footer>
+      </section>
+
+      <section className="max-h-[calc(100dvh-108px)] min-w-0 overflow-y-auto overscroll-contain rounded-xl border border-line bg-panel">
+        <header className="sticky top-0 z-10 flex h-14 items-center gap-2 border-b border-line bg-panel px-4 xl:px-5">
+          <h2 className="text-[15px] font-semibold text-fg">批次记录</h2>
+          <span className="num rounded-md bg-elevated px-1.5 py-0.5 text-xs text-fg-muted">
+            {batches.length}
+          </span>
+          <Button size="sm" variant="ghost" className="ml-auto" onClick={() => void reloadBatches()}>
+            <RefreshIcon className="size-3.5" /> 刷新
+          </Button>
+        </header>
+        {loading ? (
+          <p role="status" className="py-14 text-center text-[13px] text-fg-muted">
+            正在载入批次…
+          </p>
+        ) : !batches.length ? (
+          <ListPlaceholder
+            icon={<BatchIcon className="size-6" />}
+            title="还没有批次"
+            description="创建批次后，可以在这里跟踪进度和重试失败的任务。"
+          />
+        ) : (
+          <div className="divide-y divide-line">
+            {batches.map((batch) => (
               <BatchCard
                 key={batch.id}
                 batch={batch}
-                onOpenJobs={() => setSection("jobs")}
-                onRetry={() => void retryBatch(batch)}
-                onCancel={() => void cancelBatch(batch)}
-                onDelete={() => setDeleting(batch)}
+                onOpenJobs={() => setSection("jobs", batch.id)}
+                onRetry={() => setAction({ kind: "retry", batch })}
+                onCancel={() => setAction({ kind: "cancel", batch })}
+                onDelete={() => setAction({ kind: "delete", batch })}
               />
-            ))
-          )}
-        </section>
-      </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       <Dialog
-        open={deleting !== null}
-        title="删除批次"
-        onClose={() => setDeleting(null)}
+        open={action !== null}
+        title={actionLabel}
+        onClose={() => {
+          if (!changingBatch) closeAction();
+        }}
         footer={
           <>
-            <Button variant="ghost" onClick={() => setDeleting(null)}>
-              取消
+            <Button variant="ghost" disabled={changingBatch} onClick={closeAction}>
+              返回
             </Button>
-            <Button variant="danger" onClick={() => void confirmDelete()}>
-              删除批次
+            <Button
+              variant={action?.kind === "retry" ? "primary" : "danger"}
+              disabled={changingBatch}
+              onClick={() => void confirmAction()}
+            >
+              {changingBatch ? "处理中…" : actionLabel}
             </Button>
           </>
         }
       >
-        <p className="text-sm leading-relaxed text-fg-muted">
-          将删除批次「{deleting?.name}」及其任务记录（已生成的素材会保留在素材库中）。
+        <p className="text-sm font-medium wrap-anywhere text-fg">{action?.batch.name}</p>
+        <p className="mt-2 text-[13px] leading-relaxed text-fg-muted">
+          {action?.kind === "delete"
+            ? "将永久删除该批次及其任务记录。生成的素材会保留在素材库。"
+            : action?.kind === "cancel"
+              ? "将请求取消此批次中排队和运行中的任务，已提交的任务仍可能计费。"
+              : "将重新提交此批次中失败、已取消及待确认的任务，可能再次计费。请先向服务商核对待确认任务。"}
         </p>
+        {actionError && (
+          <div className="mt-3">
+            <Feedback message={actionError} />
+          </div>
+        )}
       </Dialog>
     </div>
   );
