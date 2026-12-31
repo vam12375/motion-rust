@@ -12,7 +12,6 @@ import type {
   CanvasMeta,
   CanvasPatch,
   CanvasRect,
-  CanvasSearchHit,
   CanvasViewport,
   CanvasViewportData,
   GraphEdge,
@@ -22,14 +21,15 @@ import type {
 import { jobsApi, type ProviderInfo } from "../../shared/bridge/jobs";
 import { errorMessage } from "../../shared/format";
 import { useAppStore } from "../../app/store";
-import { Button } from "../../shared/ui/Button";
-import { LayersIcon, PlusIcon } from "../../shared/ui/icons";
+import { assetsApi, type Asset } from "../../shared/bridge/assets";
 import { CanvasInspector } from "./CanvasInspector";
-import { CanvasSearch } from "./CanvasSearch";
+import { CanvasMenu, CanvasTools, CanvasViewTools, NodePicker } from "./CanvasTools";
 import { KeyboardShortcutsDialog } from "./KeyboardShortcutsDialog";
 import { NodeGeneratorBar } from "./NodeGeneratorBar";
 import {
-  NODE_KINDS,
+  CanvasAssetsContext,
+  nodeKindOf,
+  nodeIconClass,
   NODE_TEMPLATES,
   nodeColorClass,
   type NodeKind,
@@ -39,20 +39,8 @@ const DEFAULT_NODE_WIDTH = 220;
 const DEFAULT_NODE_HEIGHT = 90;
 const MAX_VISIBLE_NODES = 600;
 const MAX_VISIBLE_EDGES = 2000;
-const MIN_ZOOM = 0.02;
+const MIN_ZOOM = 0.003;
 const MAX_ZOOM = 3;
-
-const KIND_LABELS: Record<string, string> = {
-  text: "文本",
-  image: "图片",
-  video: "视频",
-  character: "角色",
-  scene: "场景",
-  shot: "镜头",
-  imageGen: "图片生成",
-  videoGen: "视频生成",
-  group: "分组",
-};
 
 function nodeWidth(node: GraphNode): number {
   return typeof node.width === "number" && node.width > 0 ? node.width : DEFAULT_NODE_WIDTH;
@@ -105,12 +93,16 @@ function newLargeNodeId(): string {
  * 用于 1,500+ 节点（目标 10 万级）下的平移、缩放、选择、拖动与属性编辑。
  */
 export function LargeCanvas({
-  projectId,
+  canvasId,
   initialMeta,
 }: {
-  projectId: string;
+  canvasId: string;
   initialMeta: CanvasMeta;
 }) {
+  const projectId = useAppStore((state) => state.currentProject?.id ?? "");
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [assets, setAssets] = useState<Asset[]>([]);
+  const assetsById = useMemo(() => new Map(assets.map((asset) => [asset.id, asset])), [assets]);
   const [meta, setMeta] = useState<CanvasMeta>(initialMeta);
   const [viewport, setViewport] = useState<CanvasViewport>(
     initialMeta.viewport ?? { x: 0, y: 0, zoom: 1 },
@@ -177,19 +169,20 @@ export function LargeCanvas({
 
   const loadOverview = useCallback(async () => {
     try {
-      setOverview(await canvasApi.overview(projectId, 1500));
+      setOverview(await canvasApi.overview(canvasId, 1500));
     } catch {
       // 概览加载失败不影响主画布
     }
-  }, [projectId]);
+  }, [canvasId]);
 
   useEffect(() => {
     void loadOverview();
+    void assetsApi.list(projectId).then(setAssets).catch(() => {});
     jobsApi
       .providers()
       .then(setProviders)
       .catch(() => {});
-  }, [loadOverview]);
+  }, [loadOverview, projectId]);
 
   // 视口查询（节流 60ms；过期响应丢弃）
   useEffect(() => {
@@ -198,7 +191,7 @@ export function LargeCanvas({
       const seq = ++querySeq.current;
       const v = viewport;
       try {
-        const data = await canvasApi.viewport(projectId, {
+        const data = await canvasApi.viewport(canvasId, {
           minX: -v.x / v.zoom,
           minY: -v.y / v.zoom,
           maxX: (size.width - v.x) / v.zoom,
@@ -224,7 +217,7 @@ export function LargeCanvas({
       }
     }, 60);
     return () => window.clearTimeout(timer);
-  }, [projectId, viewport, size]);
+  }, [canvasId, viewport, size]);
 
   // 持久化视口
   useEffect(() => {
@@ -232,7 +225,7 @@ export function LargeCanvas({
     if (saveViewportTimerRef.current) window.clearTimeout(saveViewportTimerRef.current);
     saveViewportTimerRef.current = window.setTimeout(() => {
       saveViewportTimerRef.current = null;
-      void canvasApi.saveViewport(projectId, viewport).catch(() => {});
+      void canvasApi.saveViewport(canvasId, viewport).catch(() => {});
     }, 400);
     return () => {
       if (saveViewportTimerRef.current) {
@@ -240,13 +233,14 @@ export function LargeCanvas({
         saveViewportTimerRef.current = null;
       }
     };
-  }, [projectId, viewport]);
+  }, [canvasId, viewport]);
 
   // 滚轮缩放（以光标为中心）
   useEffect(() => {
     const element = containerRef.current;
     if (!element) return;
     const onWheel = (event: WheelEvent) => {
+      if ((event.target as Element).closest(".large-ui")) return;
       event.preventDefault();
       const rect = element.getBoundingClientRect();
       const current = viewportRef.current;
@@ -271,8 +265,11 @@ export function LargeCanvas({
   }, [meta.bounds, size]);
 
   const scheduleOverviewRefresh = useCallback(() => {
-    window.setTimeout(() => void loadOverview(), 150);
-  }, [loadOverview]);
+    window.setTimeout(() => {
+      void loadOverview();
+      void canvasApi.meta(canvasId).then(setMeta).catch(() => {});
+    }, 150);
+  }, [loadOverview, canvasId]);
 
   const applyLocalPatch = useCallback((patch: CanvasPatch) => {
     const upserts = patch.upsertNodes ?? [];
@@ -298,7 +295,7 @@ export function LargeCanvas({
           ? edges.map((item) => (item.id === edge.id ? edge : item))
           : [...edges, edge];
       }
-      return { ...current, nodes, edges };
+      return { ...current, nodes: nodes.slice(0, MAX_VISIBLE_NODES), edges };
     });
     setSelectedNode((current) => {
       if (!current) return current;
@@ -323,30 +320,28 @@ export function LargeCanvas({
     if (!entry) return;
     historyRef.current.future.push(entry);
     try {
-      await canvasApi.applyPatch(projectId, entry.undo);
+      await canvasApi.applyPatch(canvasId, entry.undo);
       applyLocalPatch(entry.undo);
-      setMeta(await canvasApi.meta(projectId));
       scheduleOverviewRefresh();
     } catch (err) {
       setError(errorMessage(err));
     }
     setHistoryVersion((value) => value + 1);
-  }, [projectId, applyLocalPatch, scheduleOverviewRefresh]);
+  }, [canvasId, applyLocalPatch, scheduleOverviewRefresh]);
 
   const redo = useCallback(async () => {
     const entry = historyRef.current.future.pop();
     if (!entry) return;
     historyRef.current.past.push(entry);
     try {
-      await canvasApi.applyPatch(projectId, entry.redo);
+      await canvasApi.applyPatch(canvasId, entry.redo);
       applyLocalPatch(entry.redo);
-      setMeta(await canvasApi.meta(projectId));
       scheduleOverviewRefresh();
     } catch (err) {
       setError(errorMessage(err));
     }
     setHistoryVersion((value) => value + 1);
-  }, [projectId, applyLocalPatch, scheduleOverviewRefresh]);
+  }, [canvasId, applyLocalPatch, scheduleOverviewRefresh]);
 
   // 背景平移 / 取消选择
   const handleBackgroundPointerDown = useCallback(
@@ -423,9 +418,8 @@ export function LargeCanvas({
         setSelectedNode((current) =>
           current && current.id === node.id ? movedNode : current,
         );
-        setMeta((prev) => ({ ...prev, bounds: null }));
         void canvasApi
-          .applyPatch(projectId, { upsertNodes: [movedNode] })
+          .applyPatch(canvasId, { upsertNodes: [movedNode] })
           .then(() => {
             scheduleOverviewRefresh();
           })
@@ -434,7 +428,7 @@ export function LargeCanvas({
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
     },
-    [projectId, scheduleOverviewRefresh, pushHistory],
+    [canvasId, scheduleOverviewRefresh, pushHistory],
   );
 
   const patchSelectedNode = useCallback(
@@ -453,10 +447,10 @@ export function LargeCanvas({
           : state,
       );
       void canvasApi
-        .applyPatch(projectId, { upsertNodes: [updated] })
+        .applyPatch(canvasId, { upsertNodes: [updated] })
         .catch((err) => setError(errorMessage(err)));
     },
-    [projectId, pushHistory],
+    [canvasId, pushHistory],
   );
 
   const deleteNode = useCallback(
@@ -470,7 +464,7 @@ export function LargeCanvas({
           visibleRef.current?.edges.filter(
             (edge) => edge.source === id || edge.target === id,
           ) ?? [];
-        await canvasApi.applyPatch(projectId, { deleteNodeIds: [id] });
+        await canvasApi.applyPatch(canvasId, { deleteNodeIds: [id] });
         if (nodeToDelete) {
           pushHistory(
             { upsertNodes: [nodeToDelete], upsertEdges: connectedEdges },
@@ -495,7 +489,7 @@ export function LargeCanvas({
         setError(errorMessage(err));
       }
     },
-    [projectId, scheduleOverviewRefresh, pushHistory],
+    [canvasId, scheduleOverviewRefresh, pushHistory],
   );
 
   const addQuickNode = useCallback(
@@ -511,20 +505,21 @@ export function LargeCanvas({
       };
       setQuickMenu(null);
       try {
-        await canvasApi.applyPatch(projectId, { upsertNodes: [node] });
+        await canvasApi.applyPatch(canvasId, { upsertNodes: [node] });
         pushHistory({ deleteNodeIds: [node.id] }, { upsertNodes: [node] });
         setVisible((current) =>
           current
-            ? { ...current, nodes: [node, ...current.nodes] }
+            ? { ...current, nodes: [node, ...current.nodes].slice(0, MAX_VISIBLE_NODES) }
             : current,
         );
         setSelectedNode(node);
         setMeta((prev) => ({ ...prev, nodeCount: prev.nodeCount + 1 }));
+        scheduleOverviewRefresh();
       } catch (err) {
         setError(errorMessage(err));
       }
     },
-    [projectId, pushHistory],
+    [canvasId, pushHistory, scheduleOverviewRefresh],
   );
 
   const openQuickMenuAt = useCallback(
@@ -571,6 +566,7 @@ export function LargeCanvas({
     let unlisten: (() => void) | null = null;
     onCanvasChanged((payload) => {
       if (disposed || payload.projectId !== projectId) return;
+      void assetsApi.list(projectId).then(setAssets).catch(() => {});
       setVisible((current) =>
         current
           ? {
@@ -609,6 +605,7 @@ export function LargeCanvas({
   // 快捷键：Esc 关闭菜单，Delete 删除选中
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (shortcutsOpen) return;
       if (event.key === "Escape") {
         setQuickMenu(null);
         return;
@@ -639,7 +636,7 @@ export function LargeCanvas({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [deleteNode, undo, redo]);
+  }, [deleteNode, undo, redo, shortcutsOpen]);
 
   // 迷你地图
   const minimapMapping = useCallback(
@@ -670,11 +667,13 @@ export function LargeCanvas({
     const width = canvas.width;
     const height = canvas.height;
     context.clearRect(0, 0, width, height);
-    context.fillStyle = "rgba(18, 18, 22, 0.86)";
+    const palette = getComputedStyle(canvas);
+    context.fillStyle = palette.getPropertyValue("--color-panel").trim();
     context.fillRect(0, 0, width, height);
     const mapping = minimapMapping(width, height);
     if (!mapping) return;
-    context.fillStyle = "rgba(232, 180, 120, 0.55)";
+    context.fillStyle = palette.getPropertyValue("--color-accent").trim();
+    context.globalAlpha = 0.55;
     for (const point of overview) {
       context.fillRect(
         mapping.offsetX + point.x * mapping.scale,
@@ -684,7 +683,8 @@ export function LargeCanvas({
       );
     }
     const v = viewport;
-    context.strokeStyle = "#e8a33d";
+    context.globalAlpha = 1;
+    context.strokeStyle = context.fillStyle;
     context.lineWidth = 1.5;
     context.strokeRect(
       mapping.offsetX + (-v.x / v.zoom) * mapping.scale,
@@ -712,17 +712,17 @@ export function LargeCanvas({
   };
 
   const locateSearchHit = useCallback(
-    async (hit: CanvasSearchHit) => {
+    async (hit: NodePoint) => {
       const zoom = Math.max(1, Math.min(2, viewportRef.current.zoom));
       const centerX = hit.x + hit.width / 2;
-      const centerY = hit.y + hit.height / 2;
+      const centerY = hit.y + hit.height / 2 + (hit.type.endsWith("Gen") ? 108 / zoom : 0);
       setViewport({
         zoom,
         x: size.width / 2 - centerX * zoom,
         y: size.height / 2 - centerY * zoom,
       });
       try {
-        const data = await canvasApi.viewport(projectId, {
+        const data = await canvasApi.viewport(canvasId, {
           minX: hit.x - 1,
           minY: hit.y - 1,
           maxX: hit.x + hit.width + 1,
@@ -736,12 +736,26 @@ export function LargeCanvas({
         // 定位失败时至少保持视口居中
       }
     },
-    [projectId, size.width, size.height],
+    [canvasId, size.width, size.height],
   );
 
   const visibleNodes = visible?.nodes ?? [];
   const visibleEdges = visible?.edges ?? [];
   const simplified = viewport.zoom < 0.28;
+  // 极远视角仅取查询前 600 项会只剩一角。按视口过滤概览点，保持全局分布与渲染上限。
+  const sample = useMemo(() => {
+    if (!simplified || !visible?.truncated || !overview.length) return null;
+    const inView = overview.filter((point) => {
+      const x = point.x * viewport.zoom + viewport.x;
+      const y = point.y * viewport.zoom + viewport.y;
+      return x + point.width * viewport.zoom >= 0 && x <= size.width &&
+        y + point.height * viewport.zoom >= 0 && y <= size.height;
+    });
+    if (inView.length < 40) return null;
+    if (inView.length <= MAX_VISIBLE_NODES) return inView;
+    const stride = inView.length / MAX_VISIBLE_NODES;
+    return Array.from({ length: MAX_VISIBLE_NODES }, (_, i) => inView[Math.floor(i * stride)]);
+  }, [overview, size, viewport, simplified, visible?.truncated]);
   const nodeById = useMemo(() => {
     const map = new Map<string, GraphNode>();
     for (const node of visibleNodes) map.set(node.id, node);
@@ -760,11 +774,12 @@ export function LargeCanvas({
     : null;
 
   return (
-    <div className="relative flex h-full min-w-0 bg-base">
+    <CanvasAssetsContext.Provider value={assetsById}>
+    <div className="flex h-full min-w-0 bg-base">
       <div
         ref={containerRef}
         data-history-version={historyVersion}
-        className={`relative min-w-0 flex-1 select-none overflow-hidden ${
+        className={`canvas-stage select-none ${
           panning ? "cursor-grabbing" : "cursor-grab"
         }`}
         onPointerDown={handleBackgroundPointerDown}
@@ -772,7 +787,7 @@ export function LargeCanvas({
         onContextMenu={handleContextMenu}
       >
         {error ? (
-          <div className="pointer-events-none absolute left-1/2 top-4 z-30 -translate-x-1/2 rounded-full border border-danger/40 bg-raised px-4 py-1.5 text-xs text-danger shadow-lg">
+          <div className="pointer-events-none absolute inset-x-4 top-16 z-30 rounded-lg border border-danger/40 bg-raised px-4 py-1.5 text-xs text-danger shadow-lg">
             {error}
           </div>
         ) : null}
@@ -799,7 +814,7 @@ export function LargeCanvas({
                   markerHeight="6"
                   orient="auto-start-reverse"
                 >
-                  <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--color-line-strong)" />
+                  <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--canvas-edge)" />
                 </marker>
               </defs>
               {visibleEdges.map((edge: GraphEdge) => {
@@ -816,7 +831,7 @@ export function LargeCanvas({
                     key={edge.id}
                     d={`M ${sx} ${sy} C ${sx + mid} ${sy}, ${tx - mid} ${ty}, ${tx} ${ty}`}
                     fill="none"
-                    stroke="var(--color-line-strong)"
+                    stroke="var(--canvas-edge)"
                     strokeWidth={1.6}
                     markerEnd="url(#large-edge-arrow)"
                   />
@@ -825,10 +840,21 @@ export function LargeCanvas({
             </svg>
           ) : null}
 
-          {visibleNodes.map((node) => {
+          {sample ? sample.map((point) => (
+            <div
+              key={point.id}
+              className="large-node absolute cursor-zoom-in rounded-lg bg-accent/55 hover:bg-accent"
+              onClick={() => void locateSearchHit(point)}
+              style={{
+                left: point.x,
+                top: point.y,
+                width: Math.max(point.width, 4 / viewport.zoom),
+                height: Math.max(point.height, 2 / viewport.zoom),
+              }}
+            />
+          )) : visibleNodes.map((node) => {
             const selected = selectedNode?.id === node.id;
             const width = nodeWidth(node);
-            const height = simplified ? 14 : null;
             if (simplified) {
               return (
                 <div
@@ -836,22 +862,24 @@ export function LargeCanvas({
                   className={`large-node absolute cursor-pointer rounded-[2px] border ${
                     selected
                       ? "border-accent bg-accent/50"
-                      : "border-line-strong/60 bg-elevated/60"
+                      : "border-accent/30 bg-accent/15"
                   }`}
                   style={{
                     left: node.position.x,
                     top: node.position.y,
                     width,
-                    height: height ?? 14,
+                    height: nodeHeight(node),
                   }}
                   onPointerDown={(event) => handleNodePointerDown(event, node)}
                 />
               );
             }
+            const kind = nodeKindOf({ kind: node.type });
+            const { icon: Icon, label } = NODE_TEMPLATES[kind];
             return (
               <div
                 key={node.id}
-                className={`large-node absolute cursor-grab rounded-lg border bg-panel px-2.5 py-2 text-left shadow-[0_8px_24px_-18px_rgba(0,0,0,0.7)] ${
+                className={`large-node absolute cursor-grab rounded-xl border bg-panel p-3 text-left shadow-[var(--canvas-shadow)] ${
                   selected
                     ? "border-accent ring-2 ring-accent/20"
                     : nodeColorClass(
@@ -866,15 +894,11 @@ export function LargeCanvas({
                 }}
                 onPointerDown={(event) => handleNodePointerDown(event, node)}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-[10px] tracking-[0.08em] text-fg-subtle">
-                    {KIND_LABELS[node.type] ?? node.type}
-                  </span>
-                  <span className="font-mono text-[10px] text-fg-subtle/80">
-                    {node.id.slice(0, 6)}
-                  </span>
+                <div className="flex items-center gap-2 text-[13px] font-semibold">
+                  <span className={nodeIconClass(kind)}><Icon className="size-3.5" /></span>
+                  {label}
                 </div>
-                <div className="mt-1 line-clamp-2 text-[11px] leading-snug text-fg-muted">
+                <div className="mt-2 line-clamp-2 text-xs leading-snug text-fg-muted [overflow-wrap:anywhere]">
                   {nodeSummary(node)}
                 </div>
               </div>
@@ -882,121 +906,52 @@ export function LargeCanvas({
           })}
         </div>
 
-        {/* 左上角工具栏 */}
-        <div className="large-ui absolute left-4 top-4 z-20 flex items-center gap-1 rounded-xl border border-line bg-panel/95 p-1.5 shadow-[0_16px_40px_-24px_rgba(0,0,0,0.7)] backdrop-blur-md">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => useAppStore.getState().setCanvasId(null)}
-            title="返回画布库"
-            aria-label="返回画布库"
-          >
-            <LayersIcon className="h-3.5 w-3.5" />
-          </Button>
-          <span className="mx-1 h-4 w-px bg-line" />
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={() => {
-              const element = containerRef.current;
-              if (!element) return;
-              const rect = element.getBoundingClientRect();
-              openQuickMenuAt(rect.left + rect.width / 2, rect.top + rect.height / 2);
-            }}
-          >
-            <PlusIcon className="h-3.5 w-3.5" />
-            添加节点
-          </Button>
-          <span className="mx-1 h-4 w-px bg-line" />
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => void undo()}
-            disabled={historyRef.current.past.length === 0}
-            title="撤销 (⌘Z)"
-          >
-            撤销
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => void redo()}
-            disabled={historyRef.current.future.length === 0}
-            title="重做 (⇧⌘Z)"
-          >
-            重做
-          </Button>
-          <span className="mx-1 h-4 w-px bg-line" />
-          <Button variant="ghost" size="sm" onClick={fitAll} title="适应全部节点">
-            适应全部
-          </Button>
-          <button
-            type="button"
-            className="cursor-pointer rounded-full px-2 py-1 font-mono text-xs text-fg-muted hover:bg-elevated/60 hover:text-fg"
-            onClick={() =>
-              setViewport((current) => {
-                const zoom = Math.max(MIN_ZOOM, current.zoom / 1.35);
-                const cx = size.width / 2;
-                const cy = size.height / 2;
-                const flowX = (cx - current.x) / current.zoom;
-                const flowY = (cy - current.y) / current.zoom;
-                return { zoom, x: cx - flowX * zoom, y: cy - flowY * zoom };
-              })
-            }
-            aria-label="缩小画布"
-          >
-            −
-          </button>
-          <span className="num w-12 text-center font-mono text-[11px] text-fg-muted">
-            {Math.round(viewport.zoom * 100)}%
-          </span>
-          <button
-            type="button"
-            className="cursor-pointer rounded-full px-2 py-1 font-mono text-xs text-fg-muted hover:bg-elevated/60 hover:text-fg"
-            onClick={() =>
-              setViewport((current) => {
-                const zoom = Math.min(MAX_ZOOM, current.zoom * 1.35);
-                const cx = size.width / 2;
-                const cy = size.height / 2;
-                const flowX = (cx - current.x) / current.zoom;
-                const flowY = (cy - current.y) / current.zoom;
-                return { zoom, x: cx - flowX * zoom, y: cy - flowY * zoom };
-              })
-            }
-            aria-label="放大画布"
-          >
-            +
-          </button>
-          <span className="mx-1 h-4 w-px bg-line" />
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => setShortcutsOpen(true)}
-            title="快捷键与画布操作"
-          >
-            快捷键
-          </Button>
-        </div>
-
-        {/* 右上角统计 */}
-        <div className="large-ui num pointer-events-none absolute right-4 top-4 z-20 rounded-full border border-line bg-panel/90 px-3 py-1.5 text-[11px] text-fg-subtle backdrop-blur-md">
-          <span className="text-fg-muted">{meta.nodeCount.toLocaleString()}</span> 节点 · 视口内{" "}
-          <span className="text-fg-muted">
-            {(visible?.inViewNodes ?? 0).toLocaleString()}
-          </span>{" "}
-          · 渲染 {visibleNodes.length}
-          {visible?.truncated ? "（已截断，请放大查看）" : ""}
-          {meta.edgeCount > 0 ? ` · ${meta.edgeCount.toLocaleString()} 连线` : ""}
-        </div>
-
-        <CanvasSearch
-          projectId={projectId}
+        <CanvasTools
+          canvasId={canvasId}
           onLocate={(hit) => void locateSearchHit(hit)}
-          className="large-ui absolute right-4 top-16 z-30"
+          onAdd={() => {
+            if (quickMenu) {
+              setQuickMenu(null);
+              return;
+            }
+            setQuickMenu({ x: 16, y: 64, flow: {
+              x: (size.width / 2 - viewport.x) / viewport.zoom - DEFAULT_NODE_WIDTH / 2,
+              y: (size.height / 2 - viewport.y) / viewport.zoom - DEFAULT_NODE_HEIGHT / 2,
+            } });
+          }}
+          adding={Boolean(quickMenu)}
+          onUndo={() => void undo()}
+          onRedo={() => void redo()}
+          canUndo={historyRef.current.past.length > 0}
+          canRedo={historyRef.current.future.length > 0}
+          onDelete={selectedNode ? () => void deleteNode(selectedNode.id) : undefined}
+          inspectorOpen={inspectorOpen}
+          onToggleInspector={() => setInspectorOpen(!inspectorOpen)}
         />
+        <CanvasViewTools
+          zoom={viewport.zoom}
+          onZoom={(value) => setViewport((current) => {
+            const zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, value));
+            const cx = size.width / 2;
+            const cy = size.height / 2;
+            return {
+              zoom,
+              x: cx - ((cx - current.x) / current.zoom) * zoom,
+              y: cy - ((cy - current.y) / current.zoom) * zoom,
+            };
+          })}
+          fit={fitAll}
+          onShortcuts={() => setShortcutsOpen(true)}
+        >
+          <div className="num flex flex-col items-end rounded-lg bg-panel/95 px-2 py-1 text-[11px] text-fg-subtle">
+            <span className="font-medium text-fg">大图模式 · {meta.nodeCount.toLocaleString()} 节点</span>
+            <span>视口内 {(visible?.inViewNodes ?? 0).toLocaleString()} · {sample ? "抽样" : "渲染"} {sample?.length ?? visibleNodes.length}{visible?.truncated ? " · 放大查看更多" : ""}</span>
+          </div>
+        </CanvasViewTools>
 
         <NodeGeneratorBar
           projectId={projectId}
+          onAssetCreated={(asset) => setAssets((previous) => [asset, ...previous])}
           node={
             selectedNode
               ? {
@@ -1010,16 +965,13 @@ export function LargeCanvas({
           onPatchData={patchSelectedNode}
         />
 
-        <div className="large-ui pointer-events-none absolute bottom-4 left-4 z-20 rounded-lg border border-line bg-panel/85 px-3 py-1.5 text-[11px] text-fg-subtle backdrop-blur-md">
-          大图模式 · 双击空白添加节点 · 拖动平移 · 滚轮缩放 · 视口查询由 Rust 空间索引提供
-        </div>
-
         <canvas
           ref={minimapRef}
-          width={180}
-          height={120}
+          width={144}
+          height={92}
+          hidden={selectedNode?.type.endsWith("Gen")}
           onClick={handleMinimapClick}
-          className="large-ui absolute bottom-4 right-4 z-20 cursor-pointer rounded-lg border border-line bg-panel/90 shadow-lg"
+          className="large-ui absolute bottom-[68px] right-4 z-20 cursor-pointer rounded-lg border border-line bg-panel shadow-[var(--canvas-shadow)]"
           aria-label="画布缩略图"
         />
 
@@ -1029,52 +981,29 @@ export function LargeCanvas({
           </div>
         ) : null}
 
-        <KeyboardShortcutsDialog
-          open={shortcutsOpen}
-          onClose={() => setShortcutsOpen(false)}
-        />
-
         {quickMenu ? (
-          <div
-            className="large-ui absolute z-40 w-64 rounded-xl border border-line-strong bg-raised p-2 shadow-[var(--shadow-dialog)]"
-            style={{ left: quickMenu.x, top: quickMenu.y }}
-            onMouseDown={(event) => event.stopPropagation()}
-            onDoubleClick={(event) => event.stopPropagation()}
-            onContextMenu={(event) => event.preventDefault()}
-          >
-            <div className="eyebrow px-2 pb-1.5 pt-1">快速添加节点</div>
-            <div className="grid max-h-[300px] grid-cols-2 gap-1 overflow-y-auto">
-              {NODE_KINDS.map((kind) => {
-                const template = NODE_TEMPLATES[kind];
-                const Icon = template.icon;
-                return (
-                  <button
-                    key={kind}
-                    type="button"
-                    onClick={() => void addQuickNode(kind, quickMenu.flow)}
-                    className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-fg-muted transition-colors hover:bg-elevated/60 hover:text-fg"
-                  >
-                    <Icon className="h-4 w-4 shrink-0 text-accent" />
-                    <span className="truncate">{template.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          <CanvasMenu x={quickMenu.x} y={quickMenu.y} onDismiss={() => setQuickMenu(null)}>
+            <NodePicker quick onSelect={(kind) => void addQuickNode(kind, quickMenu.flow)} />
+          </CanvasMenu>
         ) : null}
       </div>
-
-      <aside className="w-[288px] shrink-0 border-l border-line bg-panel/70">
+      <KeyboardShortcutsDialog large open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      {inspectorOpen ? (
+      <aside className="w-[clamp(254px,23vw,304px)] shrink-0 border-l border-line bg-panel" aria-label="节点属性">
         <CanvasInspector
+          nodeCount={meta.nodeCount}
+          edgeCount={meta.edgeCount}
           node={inspectorNode}
-          assets={[]}
+          assets={assets}
           providers={providers}
           onPatch={patchSelectedNode}
           onDelete={(id) => void deleteNode(id)}
           onFocusHistory={() => {}}
         />
       </aside>
+      ) : null}
     </div>
+    </CanvasAssetsContext.Provider>
   );
 }
 

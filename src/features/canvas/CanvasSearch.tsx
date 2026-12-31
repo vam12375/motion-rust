@@ -1,80 +1,104 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { canvasApi, type CanvasSearchHit } from "../../shared/bridge/canvas";
 import { errorMessage } from "../../shared/format";
 import { SearchIcon, XIcon } from "../../shared/ui/icons";
+import { NODE_TEMPLATES, nodeIconClass, nodeKindOf } from "./nodeMeta";
 
-/** 画布节点搜索与定位：查询走 Rust 侧（或浏览器 Mock）全量搜索。 */
+/** 在整个画布范围内搜索，包含未渲染的大图节点。 */
 export function CanvasSearch({
-  projectId,
+  canvasId,
   onLocate,
   beforeSearch,
-  className = "relative",
 }: {
-  projectId: string;
+  canvasId: string;
   onLocate: (hit: CanvasSearchHit) => void;
   beforeSearch?: () => Promise<void> | void;
-  className?: string;
 }) {
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<CanvasSearchHit[]>([]);
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const sequenceRef = useRef(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const listId = useId();
 
   useEffect(() => {
     const trimmed = query.trim();
-    if (!trimmed) {
-      setHits([]);
-      setOpen(false);
-      setLoading(false);
-      setError(null);
-      return;
-    }
-    const sequence = ++sequenceRef.current;
-    setLoading(true);
-    const timer = window.setTimeout(() => {
-      Promise.resolve(beforeSearch?.())
-        .then(() => canvasApi.search(projectId, trimmed, 30))
-        .then((results) => {
-          if (sequence !== sequenceRef.current) return;
-          setHits(results);
-          setOpen(true);
-          setError(null);
-        })
-        .catch((err) => {
-          if (sequence !== sequenceRef.current) return;
-          setError(errorMessage(err));
-          setOpen(true);
-        })
-        .finally(() => {
-          if (sequence === sequenceRef.current) setLoading(false);
-        });
+    setError(null);
+    setHits([]);
+    setLoading(Boolean(trimmed));
+    if (!trimmed) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        await beforeSearch?.();
+        if (cancelled) return;
+        const results = await canvasApi.search(canvasId, trimmed, 30);
+        if (!cancelled) setHits(results);
+      } catch (err) {
+        if (!cancelled) setError(errorMessage(err));
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
     }, 180);
-    return () => window.clearTimeout(timer);
-  }, [projectId, query, beforeSearch]);
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [canvasId, query, beforeSearch]);
+
+  const choose = (hit: CanvasSearchHit) => {
+    onLocate(hit);
+    inputRef.current?.focus();
+    setOpen(false);
+  };
+  const expanded = open && Boolean(query.trim());
 
   return (
-    <div className={className}>
-      <div className="flex items-center gap-2 rounded-xl border border-line bg-panel/95 px-2.5 py-1.5 shadow-[0_12px_32px_-22px_rgba(0,0,0,0.7)] backdrop-blur-md transition-[border-color,box-shadow] focus-within:border-accent/70 focus-within:ring-2 focus-within:ring-accent/15">
-        <SearchIcon className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />
+    <div
+      className="relative min-w-0"
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+      }}
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) return;
+        if (event.key === "Escape") {
+          inputRef.current?.focus();
+          setOpen(false);
+          return;
+        }
+        if (!hits.length) return;
+        if (event.key === "Enter" && event.target === inputRef.current) {
+          event.preventDefault();
+          choose(hits[0]);
+        }
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault();
+          setOpen(true);
+          const buttons = Array.from(listRef.current?.querySelectorAll("button") ?? []);
+          const index = buttons.indexOf(event.target as HTMLButtonElement);
+          const next = event.key === "ArrowDown" ? index + 1 : index - 1;
+          if (next < 0 || next >= buttons.length) inputRef.current?.focus();
+          else buttons[next].focus();
+        }
+      }}
+    >
+      <div className="flex h-[30px] w-44 max-w-full items-center gap-2 rounded-lg px-2 transition-colors focus-within:bg-base focus-within:ring-2 focus-within:ring-accent/60">
+        <SearchIcon className="size-4 shrink-0 text-fg-subtle" />
         <input
+          ref={inputRef}
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          onFocus={() => {
-            if (hits.length > 0) setOpen(true);
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setOpen(true);
           }}
-          placeholder="搜索节点（名称 / 文本 / 提示词）"
+          onFocus={() => setOpen(true)}
+          onClick={() => setOpen(true)}
+          placeholder="搜索节点"
           aria-label="搜索画布节点"
-          className="w-48 bg-transparent text-xs text-fg outline-none placeholder:text-fg-subtle"
+          aria-controls={expanded ? listId : undefined}
+          className="min-w-0 flex-1 bg-transparent text-[13px] text-fg outline-none placeholder:text-fg-subtle"
         />
         {query ? (
           <button
@@ -82,44 +106,38 @@ export function CanvasSearch({
             aria-label="清空搜索"
             onClick={() => {
               setQuery("");
-              setOpen(false);
+              inputRef.current?.focus();
             }}
             className="cursor-pointer text-fg-subtle hover:text-fg"
           >
-            <XIcon className="h-3 w-3" />
+            <XIcon className="size-3.5" />
           </button>
         ) : null}
       </div>
-      {open ? (
-        <div className="absolute right-0 top-full z-40 mt-2 w-80 overflow-hidden rounded-xl border border-line-strong bg-raised shadow-[var(--shadow-dialog)]">
-          {loading ? (
-            <div className="px-3 py-3 text-xs text-fg-subtle">搜索中…</div>
+      {expanded ? (
+        <div id={listId} ref={listRef} className="absolute -right-12 top-full z-40 mt-3.5 max-h-[min(52vh,420px)] w-80 overflow-y-auto overscroll-contain rounded-xl border border-line bg-raised p-1.5 shadow-[var(--shadow-dialog)]">
+          {loading ? <div role="status" className="p-2 text-xs text-fg-subtle">搜索中…</div> : null}
+          {error ? <div role="alert" className="p-2 text-xs text-danger">{error}</div> : null}
+          {!loading && !error && !hits.length ? (
+            <div role="status" className="p-2 text-xs text-fg-subtle">没有匹配的节点</div>
           ) : null}
-          {error ? <div className="px-3 py-3 text-xs text-danger">{error}</div> : null}
-          {!loading && !error && hits.length === 0 ? (
-            <div className="px-3 py-3 text-xs text-fg-subtle">没有匹配的节点</div>
-          ) : null}
-          {hits.map((hit) => (
-            <button
-              key={hit.id}
-              type="button"
-              onClick={() => {
-                onLocate(hit);
-                setOpen(false);
-              }}
-              className="flex w-full cursor-pointer items-center gap-2 border-b border-line/60 px-3 py-2.5 text-left last:border-b-0 hover:bg-elevated/60"
-            >
-              <span className="chip shrink-0 text-fg-subtle">
-                {hit.type}
-              </span>
-              <span className="min-w-0 flex-1 truncate text-xs text-fg-muted">
-                {hit.summary}
-              </span>
-              <span className="meta-text num shrink-0 text-fg-subtle">
-                {Math.round(hit.x)},{Math.round(hit.y)}
-              </span>
-            </button>
-          ))}
+          {hits.map((hit) => {
+            const kind = nodeKindOf({ kind: hit.type });
+            const { icon: Icon, label } = NODE_TEMPLATES[kind];
+            return (
+              <button
+                key={hit.id}
+                type="button"
+                title={hit.summary}
+                onClick={() => choose(hit)}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-lg p-2 text-left hover:bg-elevated focus-visible:bg-elevated"
+              >
+                <span className={nodeIconClass(kind)}><Icon className="size-3.5" /></span>
+                <span className="min-w-0 flex-1 truncate text-[13px] text-fg">{hit.summary}</span>
+                <span className="text-xs text-fg-subtle">{label}</span>
+              </button>
+            );
+          })}
         </div>
       ) : null}
     </div>

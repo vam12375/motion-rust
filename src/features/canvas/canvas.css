@@ -1,0 +1,78 @@
+@layer theme, base, components, utilities;
+
+@layer components {
+  .canvas-dock {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 4px;
+    border: 1px solid var(--color-line);
+    border-radius: 12px;
+    background: var(--color-panel);
+    box-shadow: var(--canvas-shadow);
+    pointer-events: auto;
+    cursor: default;
+  }
+
+  .canvas-tool {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 30px;
+    height: 30px;
+    border-radius: 7px;
+    color: var(--color-fg-muted);
+    cursor: pointer;
+    transition: background-color 140ms, color 140ms;
+  }
+
+  .canvas-tool:enabled:hover {
+    color: var(--color-fg);
+    background: var(--color-elevated);
+  }
+
+  .canvas-tool:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .canvas-divider {
+    width: 1px;
+    height: 16px;
+    flex: none;
+    margin-inline: 3px;
+    background: var(--color-line);
+  }
+}
+
+.canvas-stage {
+  --canvas-shadow: var(--shadow-float);
+  --canvas-edge: color-mix(in srgb, var(--color-fg-subtle) 48%, var(--color-line));
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.canvas-stage .react-flow__edge.selected .react-flow__edge-path {
+  stroke: var(--color-accent) !important;
+}
+
+.canvas-stage .react-flow__minimap {
+  margin: 0 16px 68px 0;
+  border-color: var(--color-line);
+  box-shadow: var(--canvas-shadow);
+}
+
+.canvas-stage .react-flow__handle {
+  width: 11px;
+  height: 11px;
+  border: 2px solid var(--color-panel);
+  box-shadow: 0 0 0 1px var(--color-accent);
+  background: var(--color-accent);
+}
+
+.canvas-stage .react-flow__handle:hover {
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--color-accent) 20%, transparent);
+}

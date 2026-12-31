@@ -18,7 +18,7 @@ export const CanvasAssetsContext = createContext<Map<string, Asset>>(new Map());
 
 export const NODE_COLOR_OPTIONS = [
   { key: "", label: "默认" },
-  { key: "accent", label: "琥珀" },
+  { key: "accent", label: "靛蓝" },
   { key: "cool", label: "冷蓝" },
   { key: "success", label: "翠绿" },
   { key: "danger", label: "赤红" },
@@ -29,15 +29,15 @@ export type NodeColorKey = (typeof NODE_COLOR_OPTIONS)[number]["key"];
 export function nodeColorClass(color: string): string {
   switch (color) {
     case "accent":
-      return "border-accent/70 bg-accent/[0.05]";
+      return "border-accent/70";
     case "cool":
-      return "border-cool/70 bg-cool/[0.06]";
+      return "border-cool/70";
     case "success":
-      return "border-success/70 bg-success/[0.06]";
+      return "border-success/70";
     case "danger":
-      return "border-danger/70 bg-danger/[0.06]";
+      return "border-danger/70";
     default:
-      return "border-line-strong hover:border-accent/40";
+      return "border-line hover:border-accent/50";
   }
 }
 
@@ -67,6 +67,17 @@ export type NodeKind =
   | "videoGen"
   | "textGen"
   | "group";
+
+export function nodeIconClass(kind: NodeKind): string {
+  const tone = kind.endsWith("Gen")
+    ? "bg-accent/10 text-accent"
+    : kind === "image" || kind === "video"
+      ? "bg-success/10 text-success"
+      : kind === "text" || kind === "group"
+        ? "bg-elevated text-fg-muted"
+        : "bg-cool/10 text-cool";
+  return `inline-flex size-6 shrink-0 items-center justify-center rounded-md ${tone}`;
+}
 
 export interface NodeTemplate {
   kind: NodeKind;
@@ -195,7 +206,6 @@ export function WorkbenchNode({ data, selected }: NodeProps) {
       body = textOf(data.prompt).trim() || "填写提示词生成视频";
       break;
     case "textGen":
-      title = "AI 文本";
       body =
         textOf(data.result).trim() ||
         textOf(data.prompt).trim() ||
@@ -208,11 +218,11 @@ export function WorkbenchNode({ data, selected }: NodeProps) {
 
   const meta =
     kind === "videoGen"
-      ? `${textOf(data.model) || "未选择模型"} · ${numberOf(data.durationSeconds, 5)}s · ${textOf(data.aspectRatio) || "16:9"}`
+      ? `${textOf(data.model) || "默认模型"} · ${numberOf(data.durationSeconds, 5)}s · ${textOf(data.aspectRatio) || "16:9"}`
       : kind === "imageGen"
-        ? textOf(data.model) || "未选择模型"
+        ? textOf(data.model) || "默认模型"
         : kind === "textGen"
-          ? `${textOf(data.protocol) || "openai"} · ${textOf(data.model) || "未选择模型"}`
+          ? `${textOf(data.protocol) || "openai"} · ${textOf(data.model) || "默认模型"}`
           : null;
 
   const color = textOf(data.color);
@@ -228,7 +238,7 @@ export function WorkbenchNode({ data, selected }: NodeProps) {
               : "border-line-strong bg-base/25 hover:border-accent/40"
         }`}
       >
-        <div className="flex items-center gap-2 font-mono text-[10px] tracking-[0.08em] text-fg-subtle">
+        <div className="flex items-center gap-2 text-xs font-medium text-fg-muted">
           <GroupIcon className="h-3.5 w-3.5 text-accent" />
           <span className="truncate">{textOf(data.label) || "分组"}</span>
         </div>
@@ -238,22 +248,21 @@ export function WorkbenchNode({ data, selected }: NodeProps) {
 
   return (
     <div
-      className={`relative w-[220px] rounded-xl border px-3.5 py-3 text-left shadow-[0_12px_32px_-18px_rgba(0,0,0,0.65)] transition-[border-color,box-shadow] duration-200 ${
+      className={`relative w-[220px] rounded-xl border p-3 text-left shadow-[var(--canvas-shadow)] transition-[border-color,box-shadow] duration-150 ${
         selected
-          ? "border-accent bg-panel ring-2 ring-accent/20"
+          ? "border-accent bg-panel ring-2 ring-accent/25"
           : `bg-panel ${nodeColorClass(color)}`
       }`}
     >
       <Handle
         type="target"
         position={Position.Left}
-        className="!h-2.5 !w-2.5 !rounded-full !border-2 !border-panel !bg-accent"
       />
       <div className="flex items-center gap-2">
-        <span className="flex h-6 w-6 items-center justify-center rounded-md bg-accent/10 text-accent">
+        <span className={nodeIconClass(kind)}>
           <Icon className="h-3.5 w-3.5" />
         </span>
-        <span className="font-mono text-[10px] tracking-[0.08em] text-fg-subtle">
+        <span className="text-[13px] font-semibold text-fg">
           {template.label}
         </span>
         {color ? (
@@ -268,44 +277,32 @@ export function WorkbenchNode({ data, selected }: NodeProps) {
         <div className="mt-2 truncate text-sm font-medium text-fg">{title}</div>
       ) : null}
 
-      {(kind === "image" ||
-        kind === "video" ||
-        kind === "imageGen" ||
-        kind === "videoGen") &&
-        thumbnail
-        ? (() => {
-            return (
-              <div className="relative mt-2 overflow-hidden rounded-lg border border-line bg-base">
-                <img
-                  src={thumbnail}
-                  alt={asset?.name ?? title}
-                  className="h-24 w-full object-cover"
-                  draggable={false}
-                />
-                {kind === "video" || kind === "videoGen" ? (
-                  <span className="num absolute bottom-1.5 right-1.5 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] text-white">
-                    {asset && asset.mediaInfo.duration > 0
-                      ? `${asset.mediaInfo.duration.toFixed(1)}s`
-                      : "视频"}
-                  </span>
-                ) : null}
-              </div>
-            );
-          })()
-        : null}
+      {thumbnail ? (
+        <div className="relative mt-2 overflow-hidden rounded-lg border border-line bg-base">
+          <img
+            src={thumbnail}
+            alt={asset?.name ?? title}
+            className="h-24 w-full object-cover"
+            draggable={false}
+          />
+          {kind === "video" || kind === "videoGen" ? (
+            <span className="num absolute bottom-1.5 right-1.5 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] text-white">
+              {asset && asset.mediaInfo.duration > 0
+                ? `${asset.mediaInfo.duration.toFixed(1)}s`
+                : "视频"}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
 
       {body ? (
-        <div
-          className={`${title ? "mt-1" : "mt-2"} line-clamp-3 text-xs leading-relaxed ${
-            kind === "text" ? "text-fg-muted" : "text-fg-muted"
-          }`}
-        >
+        <div className="mt-2 line-clamp-3 text-xs leading-relaxed text-fg-muted [overflow-wrap:anywhere]">
           {body}
         </div>
       ) : null}
 
       {meta ? (
-        <div className="meta-text mt-2.5 border-t border-line pt-2 text-fg-subtle">
+        <div className="meta-text mt-2.5 truncate border-t border-line pt-2 text-fg-subtle">
           {meta}
         </div>
       ) : null}
@@ -313,7 +310,6 @@ export function WorkbenchNode({ data, selected }: NodeProps) {
       <Handle
         type="source"
         position={Position.Right}
-        className="!h-2.5 !w-2.5 !rounded-full !border-2 !border-panel !bg-accent"
       />
     </div>
   );

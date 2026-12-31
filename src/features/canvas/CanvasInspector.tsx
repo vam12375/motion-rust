@@ -7,12 +7,13 @@ import type { ProviderInfo } from "../../shared/bridge/jobs";
 import { Button } from "../../shared/ui/Button";
 import { Field } from "../../shared/ui/Field";
 import { Select } from "../../shared/ui/Select";
-import { TrashIcon } from "../../shared/ui/icons";
+import { CanvasIcon, CheckIcon, TrashIcon } from "../../shared/ui/icons";
 import {
   CanvasAssetsContext,
   NODE_COLOR_OPTIONS,
   NODE_TEMPLATES,
   nodeColorDotClass,
+  nodeIconClass,
   nodeKindOf,
   numberOf,
   textOf,
@@ -22,6 +23,8 @@ type FlowNode = Node<Record<string, unknown>, string>;
 
 interface InspectorProps {
   node: FlowNode | null;
+  nodeCount: number;
+  edgeCount: number;
   assets: Asset[];
   providers: ProviderInfo[];
   onPatch: (id: string, patch: Record<string, unknown>) => void;
@@ -45,6 +48,7 @@ function HistoryThumbButton({
     <button
       type="button"
       title={name}
+      aria-pressed={active}
       onClick={onSelect}
       className={`relative h-14 w-20 shrink-0 overflow-hidden rounded-md border ${
         active
@@ -66,36 +70,47 @@ function HistoryThumbButton({
 export function CanvasInspector({
   node,
   assets,
+  nodeCount,
+  edgeCount,
   providers,
   onPatch,
   onDelete,
   onFocusHistory,
 }: InspectorProps) {
+  const assetsById = useContext(CanvasAssetsContext);
   if (!node) {
     return (
-      <div className="flex h-full flex-col justify-between p-5">
-        <div>
-          <div className="eyebrow">Inspector</div>
-          <h3 className="mt-2 text-sm font-semibold text-fg">节点属性</h3>
-          <p className="mt-2 text-xs leading-relaxed text-fg-muted">
-            选中画布上的任意节点，在这里编辑文本、提示词、角色设定或生成参数。
-          </p>
-          <div className="mt-5 space-y-2 rounded-xl border border-line bg-base/50 p-3.5 text-[11px] leading-relaxed text-fg-subtle">
-            <div>拖拽空白处平移 · 滚轮缩放</div>
-            <div>从节点右侧圆点拖出连线表达参考关系</div>
-            <div>⌘/Ctrl + Z 撤销 · ⇧⌘/Ctrl + Z 重做</div>
-            <div>Delete 删除选中 · ⌘/Ctrl + C / V 复制粘贴</div>
-          </div>
+      <div className="h-full overflow-y-auto">
+        <div className="flex h-14 items-center gap-2 border-b border-line px-5 text-sm font-semibold">
+          <CanvasIcon className="size-4 text-accent" />画布概览
         </div>
-        <p className="text-[11px] leading-relaxed text-fg-subtle">
-          画布会自动保存，节点只描述创作意图；生成时的参数会记录为独立的任务快照。
-        </p>
+        <dl className="mx-5 grid grid-cols-2 border-b border-line py-5">
+          <div>
+            <dt className="text-xs text-fg-subtle">节点</dt>
+            <dd className="num mt-1 text-xl font-semibold">{nodeCount.toLocaleString()}</dd>
+          </div>
+          <div className="border-l border-line pl-4">
+            <dt className="text-xs text-fg-subtle">连线</dt>
+            <dd className="num mt-1 text-xl font-semibold">{edgeCount.toLocaleString()}</dd>
+          </div>
+        </dl>
+        <div className="px-5 py-5">
+          <h3 className="text-[13px] font-semibold text-fg">节点属性</h3>
+          <p className="mt-2 text-xs leading-5 text-fg-muted">选中节点后，可以在这里修改内容、调整生成参数或查看历史结果。</p>
+          <dl className="mt-6 space-y-3 text-xs text-fg-muted">
+            {[["添加节点", "双击空白处"], ["平移画布", "拖动空白处"], ["缩放画布", "滚轮或触控板"], ["撤销操作", "⌘ / Ctrl + Z"]].map(([label, action]) => (
+              <div key={label} className="flex items-center justify-between gap-2">
+                <dt>{label}</dt>
+                <dd className="rounded-md border border-line bg-base px-1.5 py-0.5 text-[11px] text-fg-subtle">{action}</dd>
+              </div>
+            ))}
+          </dl>
+        </div>
       </div>
     );
   }
 
   const data = node.data;
-  const assetsById = useContext(CanvasAssetsContext);
   const kind = nodeKindOf(data);
   const color = textOf(data.color);
   const historyItems =
@@ -142,20 +157,13 @@ export function CanvasInspector({
       className="flex h-full flex-col"
       onFocusCapture={onFocusHistory}
     >
-      <div className="border-b border-line p-5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="eyebrow">Inspector</div>
-          <span className="meta-text text-fg-subtle">
-            {node.id.slice(0, 8)}
-          </span>
-        </div>
-        <div className="mt-2 flex items-center gap-2">
-          <TemplateIcon className="h-4 w-4 text-accent" />
-          <h3 className="text-sm font-semibold text-fg">{template.label}</h3>
-        </div>
+      <div className="flex h-14 shrink-0 items-center gap-2.5 border-b border-line px-4">
+        <span className={nodeIconClass(kind)}><TemplateIcon className="size-4" /></span>
+        <h3 className="text-sm font-semibold text-fg">{template.label}</h3>
+        <span className="ml-auto text-xs text-fg-subtle">节点属性</span>
       </div>
 
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
+      <div key={node.id} className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-4">
         {kind === "text" ? (
           <Field label="文本内容">
             <textarea
@@ -270,6 +278,16 @@ export function CanvasInspector({
               />
             </Field>
 
+            {kind === "imageGen" ? (
+              <Field label="生图模型">
+                <input
+                  className="input text-xs"
+                  value={textOf(data.model)}
+                  placeholder="使用设置中的默认模型"
+                  onChange={(event) => onPatch(node.id, { model: event.target.value })}
+                />
+              </Field>
+            ) : (
             <Field label="服务商 / 模型">
               <Select
                 aria-label="服务商 / 模型"
@@ -304,6 +322,7 @@ export function CanvasInspector({
               />
             </Field>
 
+            )}
             {kind === "videoGen" ? (
               <>
                 <div className="grid grid-cols-2 gap-3">
@@ -345,36 +364,6 @@ export function CanvasInspector({
             ) : null}
           </>
         ) : null}
-
-        <Field label="颜色标签">
-          <div className="flex flex-wrap gap-1.5">
-            {NODE_COLOR_OPTIONS.map((option) => {
-              const active = color === option.key;
-              return (
-                <button
-                  key={option.key || "none"}
-                  type="button"
-                  aria-label={`颜色 ${option.label}`}
-                  aria-pressed={active}
-                  title={option.label}
-                  onClick={() =>
-                    onPatch(node.id, { color: option.key === "" ? null : option.key })
-                  }
-                  className={`flex cursor-pointer items-center gap-1.5 rounded-full border px-2 py-1 text-[11px] transition-colors ${
-                    active
-                      ? "border-accent/70 bg-accent/10 text-accent"
-                      : "border-line bg-base/60 text-fg-muted hover:border-line-strong hover:text-fg"
-                  }`}
-                >
-                  <span
-                    className={`h-2 w-2 rounded-full ${nodeColorDotClass(option.key)}`}
-                  />
-                  {option.label}
-                </button>
-              );
-            })}
-          </div>
-        </Field>
 
         {historyItems.length > 0 ? (
           <Field label={`生成历史（${historyItems.length}）`}>
@@ -456,6 +445,7 @@ export function CanvasInspector({
                         key={`${index}-${entryPrompt.slice(0, 12)}`}
                         type="button"
                         title={result}
+                        aria-pressed={active}
                         onClick={() =>
                           onPatch(node.id, {
                             prompt: entryPrompt,
@@ -502,13 +492,42 @@ export function CanvasInspector({
             />
           </Field>
         ) : null}
+        <fieldset className="border-t border-line pt-4">
+          <legend className="sr-only">颜色标签</legend>
+          <div className="flex items-center justify-between gap-2 text-xs text-fg-muted">
+            颜色标签
+            <span className="text-fg-subtle">{NODE_COLOR_OPTIONS.find((option) => option.key === color)?.label}</span>
+          </div>
+          <div className="mt-2 flex gap-2">
+            {NODE_COLOR_OPTIONS.map((option) => {
+              const active = color === option.key;
+              return (
+                <button
+                  key={option.key || "none"}
+                  type="button"
+                  aria-label={`颜色 ${option.label}`}
+                  aria-pressed={active}
+                  title={option.label}
+                  onClick={() => onPatch(node.id, { color: option.key || null })}
+                  className={`flex size-7 cursor-pointer items-center justify-center rounded-full border transition-colors ${
+                    active ? "border-fg-muted" : "border-transparent hover:border-line-strong"
+                  }`}
+                >
+                  <span className={`flex size-5 items-center justify-center rounded-full text-panel ${nodeColorDotClass(option.key)}`}>
+                    {active ? <CheckIcon className="size-3.5" /> : null}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </fieldset>
       </div>
 
-      <div className="border-t border-line p-4">
+      <div className="border-t border-line p-3">
         <Button
           variant="ghost"
           size="sm"
-          className="w-full justify-start text-danger hover:bg-danger/10 hover:text-danger"
+          className="w-full text-danger hover:bg-danger/10 hover:text-danger"
           onClick={() => onDelete(node.id)}
         >
           <TrashIcon className="h-3.5 w-3.5" />

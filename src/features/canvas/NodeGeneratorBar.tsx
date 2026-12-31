@@ -8,7 +8,7 @@ import { ASPECT_RATIOS } from "../../shared/bridge/types";
 import { errorMessage } from "../../shared/format";
 import { Button } from "../../shared/ui/Button";
 import { Select } from "../../shared/ui/Select";
-import { SparklesIcon } from "../../shared/ui/icons";
+import { ChevronDownIcon, SparklesIcon } from "../../shared/ui/icons";
 
 function textOf(value: unknown): string {
   return typeof value === "string" ? value : "";
@@ -58,11 +58,13 @@ export function NodeGeneratorBar({
   const [gatewayTextOpenai, setGatewayTextOpenai] = useState("");
   const [gatewayTextAnthropic, setGatewayTextAnthropic] = useState("");
   const [size, setSize] = useState("1024x1024");
+  const [collapsed, setCollapsed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
+    setCollapsed(false);
     setError(null);
     setNotice(null);
   }, [node?.id]);
@@ -259,16 +261,16 @@ export function NodeGeneratorBar({
 
   return (
     <div
-      className="large-ui canvas-ui absolute bottom-4 left-1/2 z-30 w-[min(760px,calc(100%-400px))] min-w-[360px] -translate-x-1/2 rounded-2xl border border-line-strong bg-panel/95 p-3 shadow-[var(--shadow-dialog)] backdrop-blur-md"
+      className="large-ui canvas-ui absolute bottom-[68px] left-1/2 z-20 max-h-[50%] w-[min(640px,calc(100%-32px))] -translate-x-1/2 cursor-default select-text overflow-y-auto overscroll-contain rounded-xl border border-line bg-panel p-3 shadow-[var(--shadow-float)]"
       onPointerDown={(event) => event.stopPropagation()}
       onMouseDown={(event) => event.stopPropagation()}
       onDoubleClick={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.stopPropagation()}
     >
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+      <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <SparklesIcon className="h-3.5 w-3.5 text-accent" />
-          <span className="eyebrow">
+          <span className="text-xs font-semibold text-fg">
             {isImage
               ? "Image generator / 图片生成"
               : isText
@@ -276,21 +278,25 @@ export function NodeGeneratorBar({
                 : "Video generator / 视频生成"}
           </span>
         </div>
-        <span className="meta-text truncate text-fg-subtle">
-          {isText
-            ? `${textProtocol === "anthropic" ? "Anthropic" : "OpenAI"} · ${
-                effectiveTextModel || "未选择模型"
-              }`
-            : isImage
-              ? `尺寸 ${size}`
-              : currentEntry
-                ? `${currentEntry.providerName} · ${currentEntry.model.label}`
-                : "尚未配置视频模型"}
+        <span className="ml-auto truncate text-xs text-fg-subtle">
+          {isText ? effectiveTextModel || "未选择模型" : isImage ? effectiveImageModel || "未选择模型" : currentEntry?.providerName || "尚未配置视频模型"}
         </span>
+        <button
+          type="button"
+          className="canvas-tool -my-1 size-6"
+          aria-expanded={!collapsed}
+          aria-label={collapsed ? "展开生成器" : "收起生成器"}
+          title={collapsed ? "展开生成器" : "收起生成器"}
+          onClick={() => setCollapsed(!collapsed)}
+        >
+          <ChevronDownIcon className={collapsed ? "size-4 rotate-180" : "size-4"} />
+        </button>
       </div>
 
+      <div hidden={collapsed}>
       <textarea
-        className="textarea mt-2 min-h-[44px] w-full text-xs"
+        className="textarea mt-2 block max-h-36 min-h-12 w-full text-[13px]"
+        aria-label="生成提示词"
         rows={2}
         value={prompt}
         placeholder={
@@ -304,10 +310,10 @@ export function NodeGeneratorBar({
       />
 
       {isText ? (
-        <div className="mt-2 flex flex-wrap items-center gap-2">
+        <div className="mt-2 flex items-center gap-2">
           <Select
             size="sm"
-            className="w-36"
+            className="max-w-36 shrink-0"
             value={textProtocol}
             aria-label="文本接口"
             options={[
@@ -319,7 +325,7 @@ export function NodeGeneratorBar({
             }
           />
           <input
-            className="input h-9 w-52 font-mono text-xs"
+            className="input h-8 min-w-0 flex-1 font-mono text-xs"
             value={
               textOf(node.data.model) ||
               (textProtocol === "anthropic" ? gatewayTextAnthropic : gatewayTextOpenai)
@@ -341,9 +347,9 @@ export function NodeGeneratorBar({
           </Button>
         </div>
       ) : isImage ? (
-        <div className="mt-2 flex flex-wrap items-center gap-2">
+        <div className="mt-2 flex items-center gap-2">
           <input
-            className="input h-9 w-44 font-mono text-xs"
+            className="input h-8 min-w-0 flex-1 font-mono text-xs"
             value={textOf(node.data.model) || gatewayImageModel}
             placeholder="生图模型，例如 gpt-image-2"
             aria-label="生图模型"
@@ -351,7 +357,7 @@ export function NodeGeneratorBar({
           />
           <Select
             size="sm"
-            className="w-32"
+            className="max-w-32 shrink-0"
             value={size}
             aria-label="图片尺寸"
             options={IMAGE_SIZES.map((item) => ({
@@ -372,7 +378,7 @@ export function NodeGeneratorBar({
         </div>
       ) : (
         <>
-          <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div className="mt-2 grid grid-cols-[minmax(0,1fr)_5.25rem_5.25rem_minmax(0,1fr)] gap-2">
             <Select
               size="sm"
               value={
@@ -384,7 +390,7 @@ export function NodeGeneratorBar({
               aria-label="视频模型"
               options={modelEntries.map((entry) => ({
                 value: `${entry.providerId}::${entry.model.id}`,
-                label: `${entry.providerName} · ${entry.model.label}`,
+                label: entry.model.label,
                 description: entry.model.id,
               }))}
               onChange={(next) => {
@@ -414,7 +420,7 @@ export function NodeGeneratorBar({
               onChange={(next) => onPatchData(node.id, { aspectRatio: next })}
             />
             <input
-              className="input h-9 text-xs"
+              className="input h-8 min-w-0 text-xs"
               value={negativePrompt}
               placeholder="负向提示词（可选）"
               aria-label="负向提示词"
@@ -425,7 +431,7 @@ export function NodeGeneratorBar({
           </div>
           <div className="mt-2 flex items-center gap-2">
             <span className="text-[11px] leading-relaxed text-fg-subtle">
-              提交后会创建 1 个生成任务进入队列，结果自动进入素材库。
+              提交后进入任务队列，完成后自动加入素材库。
             </span>
             <Button
               variant="primary"
@@ -440,10 +446,11 @@ export function NodeGeneratorBar({
         </>
       )}
 
+      </div>
       {error ? (
         <div
           role="alert"
-          className="mt-2 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-danger"
+          className="mt-2 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-1.5 text-xs leading-relaxed text-danger [overflow-wrap:anywhere]"
         >
           {error}
           {isImage || isText ? (
@@ -460,7 +467,7 @@ export function NodeGeneratorBar({
       {notice ? (
         <div
           role="status"
-          className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-success/40 bg-success/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-success"
+          className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-success/40 bg-success/10 px-2.5 py-1.5 text-xs leading-relaxed text-success [overflow-wrap:anywhere]"
         >
           <span>{notice}</span>
           {!isText ? (

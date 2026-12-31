@@ -10,10 +10,8 @@ import {
 import {
   Background,
   BackgroundVariant,
-  Controls,
   MarkerType,
   MiniMap,
-  Panel,
   ReactFlow,
   ReactFlowProvider,
   addEdge,
@@ -26,7 +24,6 @@ import {
   type OnConnect,
   type Viewport,
 } from "@xyflow/react";
-import "@xyflow/react/dist/style.css";
 import { useAppStore } from "../../app/store";
 import { assetsApi, pickMediaFiles, type Asset } from "../../shared/bridge/assets";
 import {
@@ -40,21 +37,22 @@ import { jobsApi, type ProviderInfo } from "../../shared/bridge/jobs";
 import { browserMockEnabled, listenFileDrop } from "../../shared/bridge/runtime";
 import { errorMessage } from "../../shared/format";
 import { Button } from "../../shared/ui/Button";
+import { Dialog } from "../../shared/ui/Dialog";
 import {
-  CanvasIcon,
-  LayersIcon,
-  PlusIcon,
+  CopyIcon,
+  GroupIcon,
   TrashIcon,
   UploadIcon,
 } from "../../shared/ui/icons";
 import { CanvasInspector } from "./CanvasInspector";
-import { CanvasSearch } from "./CanvasSearch";
+import { CanvasMenu, CanvasTools, FlowViewTools, NodePicker } from "./CanvasTools";
+import { CanvasEmpty } from "./CanvasEmpty";
+import { prefersReducedMotion } from "../../shared/motion";
 import { KeyboardShortcutsDialog } from "./KeyboardShortcutsDialog";
 import { NodeGeneratorBar } from "./NodeGeneratorBar";
 import { LargeCanvas, LARGE_CANVAS_THRESHOLD } from "./LargeCanvas";
 import {
   CanvasAssetsContext,
-  NODE_KINDS,
   NODE_TEMPLATES,
   nodeKindOf,
   nodeTypes,
@@ -91,7 +89,7 @@ function edgeFromGraph(edge: {
     targetHandle: edge.targetHandle ?? undefined,
     type: "default",
     markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
-    style: { stroke: "var(--color-line-strong)", strokeWidth: 1.6 },
+    style: { stroke: "var(--canvas-edge)", strokeWidth: 1.6 },
     data: { edgeType: edge.edgeType ?? "reference" },
   };
 }
@@ -117,7 +115,10 @@ function CanvasEditor({
   const [savedAt, setSavedAt] = useState<string | null>(null);
   const [assets, setAssets] = useState<Asset[]>([]);
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [confirmStress, setConfirmStress] = useState(false);
+  const [seeding, setSeeding] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [quickMenu, setQuickMenu] = useState<{
     x: number;
@@ -311,7 +312,7 @@ function CanvasEditor({
           setViewport(graph.viewport);
         } else if (loadedNodes.length > 0) {
           window.setTimeout(() => {
-            if (!cancelled) void fitView({ padding: 0.22, duration: 0 });
+            if (!cancelled) void fitView({ padding: { x: 40, y: 80 }, maxZoom: 1.1, duration: 0 });
           }, 60);
         }
         window.setTimeout(() => {
@@ -382,14 +383,28 @@ function CanvasEditor({
         const wrapper = wrapperRef.current;
         if (wrapper) {
           const rect = wrapper.getBoundingClientRect();
+          const availableHeight = rect.height - (kind.endsWith("Gen") ? 200 : 0);
           const center = screenToFlowPosition({
             x: rect.left + rect.width / 2,
-            y: rect.top + rect.height / 2,
+            y: rect.top + availableHeight / 2,
           });
-          position = {
-            x: center.x - 110 + (Math.random() - 0.5) * 60,
-            y: center.y - 40 + (Math.random() - 0.5) * 40,
-          };
+          // 优先填充视口中部的空位，避免通过工具栏连续添加的节点相互遮挡。
+          const { zoom } = getViewport();
+          const height = kind.endsWith("Gen") ? 132 : 94;
+          const left = center.x - 110;
+          const top = center.y - height / 2;
+          const candidates = [0, -1, 1].flatMap((row) =>
+            [0, 1, -1].map((col) => ({ x: left + col * 254, y: top + row * 148 })),
+          );
+          position = candidates.find(({ x, y }) =>
+            (Math.abs(x - left) + 110) * zoom < rect.width / 2 &&
+            (Math.abs(y - top) + height / 2) * zoom < availableHeight / 2 - 56 &&
+            !nodesRef.current.some((item) =>
+              !item.parentId && x < item.position.x + (item.measured?.width ?? 220) + 12 &&
+              x + 232 > item.position.x && y < item.position.y + (item.measured?.height ?? 94) + 12 &&
+              y + height + 12 > item.position.y,
+            ),
+          ) ?? { x: left + (nodesRef.current.length % 4) * 24, y: top };
         }
       }
       const node: FlowNode = {
@@ -407,7 +422,7 @@ function CanvasEditor({
       setQuickMenu(null);
       setNodeMenu(null);
     },
-    [pushHistory, screenToFlowPosition, applyGraph],
+    [pushHistory, screenToFlowPosition, getViewport, applyGraph],
   );
 
   const collectRemovedNodeIds = useCallback((seedIds: Set<string>) => {
@@ -959,7 +974,7 @@ function CanvasEditor({
       [...nodesRef.current.map((node) => ({ ...node, selected: false })), ...nodesToAdd],
       [...edgesRef.current, ...edgesToAdd],
     );
-    window.setTimeout(() => void fitView({ padding: 0.2, duration: 400 }), 80);
+    window.setTimeout(() => void fitView({ padding: { x: 40, y: 80 }, maxZoom: 1.1, duration: prefersReducedMotion() ? 0 : 280 }), 80);
   }, [pushHistory, applyGraph, fitView]);
 
   const onConnect: OnConnect = useCallback(
@@ -978,7 +993,7 @@ function CanvasEditor({
           id: uid("e"),
           type: "default",
           markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
-          style: { stroke: "var(--color-line-strong)", strokeWidth: 1.6 },
+          style: { stroke: "var(--canvas-edge)", strokeWidth: 1.6 },
           data: { edgeType: "reference" },
         },
         edgesRef.current,
@@ -997,12 +1012,13 @@ function CanvasEditor({
         void canvasApi.saveViewport(canvasScopeId, viewport).catch(() => {});
       }, 450);
     },
-    [projectId],
+    [projectId, canvasScopeId],
   );
 
   // 键盘快捷键
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (shortcutsOpen || confirmStress || seeding) return;
       if (event.key === "Escape") {
         setPaletteOpen(false);
         setQuickMenu(null);
@@ -1055,6 +1071,9 @@ function CanvasEditor({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    shortcutsOpen,
+    confirmStress,
+    seeding,
     undo,
     redo,
     copySelected,
@@ -1109,7 +1128,7 @@ function CanvasEditor({
       setNodes(nextNodes);
       void setCenter(hit.x + hit.width / 2, hit.y + hit.height / 2, {
         zoom: Math.max(1, Math.min(1.5, getViewport().zoom)),
-        duration: 300,
+        duration: prefersReducedMotion() ? 0 : 240,
       });
     },
     [setNodes, setCenter, getViewport],
@@ -1128,22 +1147,22 @@ function CanvasEditor({
     const group = selected.find((node) => node.data.container);
     return {
       canGroup: topLevel.length >= 2,
-      canLayout: topLevel.length >= 2,
       groupId: group?.id ?? null,
     };
   }, [nodes]);
 
   const seedStress = useCallback(async () => {
-    if (!projectId) return;
+    if (!projectId || seeding || saveState === "saving" || saveState === "error") return;
+    setSeeding(true);
     try {
-      setSaveState("saving");
       await canvasApi.stressSeed(canvasScopeId, 100_000);
       onEnterLargeMode();
     } catch (err) {
-      setSaveState("error");
+      setConfirmStress(false);
+      setSeeding(false);
       setLoadError(errorMessage(err));
     }
-  }, [canvasScopeId, onEnterLargeMode]);
+  }, [projectId, canvasScopeId, onEnterLargeMode, seeding, saveState]);
 
   const saveLabel =
     saveState === "saving"
@@ -1154,36 +1173,30 @@ function CanvasEditor({
           ? `已保存 ${savedAt}`
           : "自动保存";
 
+  const closeMenus = () => {
+    setPaletteOpen(false);
+    setNodeMenu(null);
+    setQuickMenu(null);
+  };
+  const showGenerator = selectedNode && nodeKindOf(selectedNode.data).endsWith("Gen");
+
   return (
     <CanvasAssetsContext.Provider value={assetsById}>
-    <div
-      ref={wrapperRef}
-      className="relative flex h-full min-w-0 bg-base"
-      onKeyDown={(event) => {
-        if (event.key === "Escape") {
-          setPaletteOpen(false);
-          setQuickMenu(null);
-          setNodeMenu(null);
-        }
-      }}
-      onDoubleClick={handleWrapperDoubleClick}
-      onContextMenu={handleWrapperContextMenu}
-      onDragOver={handleWrapperDragOver}
-      onDrop={handleWrapperDrop}
-    >
-      <div className="relative min-w-0 flex-1">
-        {loadError ? (
-          <div className="pointer-events-none absolute left-1/2 top-4 z-20 -translate-x-1/2 rounded-full border border-danger/40 bg-raised px-4 py-1.5 text-xs text-danger shadow-lg">
-            {loadError}
-          </div>
-        ) : null}
-
-        <CanvasSearch
-          projectId={canvasScopeId}
-          onLocate={locateSearchHit}
-          beforeSearch={persistNow}
-          className="absolute right-4 top-16 z-30"
-        />
+      <div className="flex h-full min-w-0 bg-base">
+        <div
+          ref={wrapperRef}
+          className="canvas-stage"
+          onDoubleClick={handleWrapperDoubleClick}
+          onContextMenu={handleWrapperContextMenu}
+          onDragOver={handleWrapperDragOver}
+          onDrop={handleWrapperDrop}
+        >
+          {loadError ? (
+            <div role="alert" className="absolute inset-x-4 top-16 z-20 flex items-center justify-between gap-2 rounded-lg border border-danger/40 bg-raised px-4 py-2 text-xs text-danger">
+              <span className="min-w-0 [overflow-wrap:anywhere]">{loadError}</span>
+              <button type="button" className="shrink-0 cursor-pointer underline" onClick={() => setLoadError(null)}>知道了</button>
+            </div>
+          ) : null}
 
         <ReactFlow
           nodes={nodes}
@@ -1195,11 +1208,7 @@ function CanvasEditor({
           onNodeDragStart={() => pushHistory()}
           onNodeDragStop={() => markDirty()}
           onMoveEnd={handleMoveEnd}
-          onPaneClick={() => {
-            setQuickMenu(null);
-            setNodeMenu(null);
-            setPaletteOpen(false);
-          }}
+          onPaneClick={closeMenus}
           onNodeContextMenu={(event, node) => {
             event.preventDefault();
             const rect = wrapperRef.current?.getBoundingClientRect();
@@ -1221,7 +1230,7 @@ function CanvasEditor({
           defaultEdgeOptions={{
             type: "default",
             markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
-            style: { stroke: "var(--color-line-strong)", strokeWidth: 1.6 },
+            style: { stroke: "var(--canvas-edge)", strokeWidth: 1.6 },
           }}
         >
           <Background
@@ -1230,219 +1239,82 @@ function CanvasEditor({
             size={1.2}
             color="var(--flow-dot)"
           />
-          <Controls position="bottom-left" showInteractive={false} />
-          <MiniMap
-            position="bottom-right"
-            pannable
-            zoomable
-            nodeColor="var(--color-accent)"
-            nodeStrokeWidth={0}
-            maskColor="var(--flow-mask)"
-            className="!bg-panel"
-          />
+          {nodes.length > 0 && !showGenerator ? (
+            <MiniMap
+              position="bottom-right"
+              pannable
+              zoomable
+              nodeColor="var(--color-accent)"
+              nodeStrokeWidth={0}
+              maskColor="var(--flow-mask)"
+              className="!bg-panel"
+              style={{ width: 144, height: 92 }}
+              ariaLabel="画布缩略图"
+            />
+          ) : null}
+        </ReactFlow>
 
-          <Panel position="top-left" className="!m-4">
-            <div className="relative flex items-center gap-1 rounded-xl border border-line bg-panel/95 p-1.5 shadow-[0_16px_40px_-24px_rgba(0,0,0,0.7)] backdrop-blur-md">
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => useAppStore.getState().setCanvasId(null)}
-                title="返回画布库"
-                aria-label="返回画布库"
-              >
-                <LayersIcon className="h-3.5 w-3.5" />
-              </Button>
-              <span className="mx-1 h-4 w-px bg-line" />
-              <Button
-                variant="primary"
-                size="sm"
-                onClick={() => setPaletteOpen((open) => !open)}
-              >
-                <PlusIcon className="h-3.5 w-3.5" />
-                添加节点
-              </Button>
-              <span className="mx-1 h-4 w-px bg-line" />
-              <Button variant="ghost" size="sm" onClick={undo} title="撤销 (⌘Z)">
-                撤销
-              </Button>
-              <Button variant="ghost" size="sm" onClick={redo} title="重做 (⇧⌘Z)">
-                重做
-              </Button>
-              <span className="mx-1 h-4 w-px bg-line" />
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={deleteSelected}
-                title="删除选中 (Delete)"
-                aria-label="删除选中"
-              >
-                <TrashIcon className="h-3.5 w-3.5" />
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => void fitView({ padding: 0.2, duration: 300 })}
-                title="适应画布"
-              >
-                适应
-              </Button>
-              <span className="mx-1 h-4 w-px bg-line" />
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => void seedStress()}
-                title="生成 10 万节点，切换大图模式验证性能"
-              >
-                压测
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => setShortcutsOpen(true)}
-                title="快捷键与画布操作"
-              >
-                快捷键
-              </Button>
+        <CanvasTools
+          canvasId={canvasScopeId}
+          onLocate={locateSearchHit}
+          beforeSearch={persistNow}
+          onAdd={() => {
+            setQuickMenu(null);
+            setNodeMenu(null);
+            setPaletteOpen((open) => !open);
+          }}
+          adding={paletteOpen}
+          onUndo={undo}
+          onRedo={redo}
+          canUndo={historyRef.current.past.length > 0}
+          canRedo={historyRef.current.future.length > 0}
+          onDelete={selectedNode || edges.some((edge) => edge.selected) ? deleteSelected : undefined}
+          inspectorOpen={inspectorOpen}
+          onToggleInspector={() => setInspectorOpen(!inspectorOpen)}
+        >
+          {selectionState.canGroup || selectionState.groupId ? (
+            <div className="canvas-dock absolute left-0 top-full mt-2" role="group" aria-label="排列节点">
               {selectionState.canGroup ? (
                 <>
-                  <span className="mx-1 h-4 w-px bg-line" />
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={groupSelected}
-                    title="编组选中节点 (⌘/Ctrl+G)"
-                  >
-                    编组
+                  <Button variant="ghost" size="sm" onClick={groupSelected} title="编组选中节点 (⌘/Ctrl + G)">
+                    <GroupIcon className="size-4" />编组
                   </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={layoutSelectedGrid}
-                    title="网格排列选中节点"
-                  >
-                    网格
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => alignSelected("left")}
-                    title="左对齐选中节点"
-                  >
-                    左齐
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => alignSelected("top")}
-                    title="顶对齐选中节点"
-                  >
-                    顶齐
-                  </Button>
+                  <span className="canvas-divider" />
+                  <Button variant="ghost" size="sm" onClick={layoutSelectedGrid}>网格</Button>
+                  <Button variant="ghost" size="sm" onClick={() => alignSelected("left")}>左齐</Button>
+                  <Button variant="ghost" size="sm" onClick={() => alignSelected("top")}>顶齐</Button>
                 </>
               ) : null}
               {selectionState.groupId ? (
-                <>
-                  <span className="mx-1 h-4 w-px bg-line" />
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={ungroupSelected}
-                    title="取消编组 (⇧⌘/Ctrl+G)"
-                  >
-                    取消编组
-                  </Button>
-                </>
-              ) : null}
-
-              {paletteOpen ? (
-                <div className="absolute left-0 top-full z-30 mt-2 w-72 rounded-xl border border-line-strong bg-raised p-2 shadow-[var(--shadow-dialog)]">
-                  <div className="eyebrow px-2 pb-1.5 pt-1">选择节点类型</div>
-                  <div className="grid grid-cols-3 gap-1">
-                    {NODE_KINDS.map((kind) => {
-                      const template = NODE_TEMPLATES[kind];
-                      const Icon = template.icon;
-                      return (
-                        <button
-                          key={kind}
-                          type="button"
-                          onClick={() => addNode(kind)}
-                          className="flex cursor-pointer flex-col items-center gap-1.5 rounded-lg px-2 py-2.5 text-xs text-fg-muted transition-colors hover:bg-elevated/60 hover:text-fg"
-                        >
-                          <Icon className="h-4 w-4 text-accent" />
-                          {template.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
+                <Button variant="ghost" size="sm" onClick={ungroupSelected} title="取消编组 (⇧⌘/Ctrl + G)">取消编组</Button>
               ) : null}
             </div>
-          </Panel>
+          ) : null}
+        </CanvasTools>
 
-          <Panel position="top-right" className="!m-4">
-            <div className="flex items-center gap-2 rounded-full border border-line bg-panel/90 px-3 py-1.5 backdrop-blur-md">
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  saveState === "error"
-                    ? "bg-danger"
-                    : saveState === "saving"
-                      ? "pulse-soft bg-accent"
-                      : "bg-success"
-                }`}
-                aria-hidden="true"
-              />
-              <span className="text-[11px] tracking-[0.02em] text-fg-subtle">
-                {saveLabel}
-              </span>
-            </div>
-          </Panel>
-        </ReactFlow>
-
-        {ready && nodes.length === 0 ? (
-          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
-            <div className="pointer-events-auto grid-paper flex w-[380px] flex-col items-center rounded-2xl border border-dashed border-line-strong bg-panel/90 px-8 py-9 text-center backdrop-blur-sm">
-              <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-accent/30 bg-accent/10 text-accent">
-                <CanvasIcon className="h-6 w-6" />
-              </div>
-              <h2 className="mt-4 text-base font-semibold text-fg">空白画布</h2>
-              <p className="mt-2 text-xs leading-relaxed text-fg-muted">
-                添加节点开始组织创意、角色、场景与生成流程；连线表达参考关系。
-              </p>
-              <div className="mt-5 flex gap-2">
-                <Button variant="primary" size="sm" onClick={() => setPaletteOpen(true)}>
-                  <PlusIcon className="h-3.5 w-3.5" />
-                  添加节点
-                </Button>
-                <Button variant="secondary" size="sm" onClick={insertSample}>
-                  载入示例流程
-                </Button>
-              </div>
-            </div>
+        <FlowViewTools onShortcuts={() => setShortcutsOpen(true)} onStress={() => {
+          if (browserMockEnabled() && nodes.length === 0 && saveState === "idle") void seedStress();
+          else setConfirmStress(true);
+        }}>
+          <div role="status" className="num flex items-center gap-2 rounded-lg bg-base/90 px-2 py-1.5 text-xs text-fg-muted">
+            <span
+              className={`size-1.5 rounded-full ${
+                saveState === "error" ? "bg-danger" : saveState === "saving" ? "pulse-soft bg-accent" : "bg-success"
+              }`}
+              aria-hidden="true"
+            />
+            {saveLabel}
           </div>
-        ) : null}
+        </FlowViewTools>
 
+        {ready && !loadError && nodes.length === 0 ? (
+          <CanvasEmpty onAdd={() => setPaletteOpen(true)} onSample={insertSample} />
+        ) : null}
         {!ready ? (
-          <div className="absolute inset-0 z-10 flex items-center justify-center bg-base/60">
-            <span className="text-xs text-fg-subtle">正在载入画布…</span>
+          <div className="absolute inset-0 z-40 flex items-center justify-center bg-base/70 text-xs text-fg-subtle">
+            正在载入画布…
           </div>
         ) : null}
-      </div>
-
-      <aside className="w-[288px] shrink-0 border-l border-line bg-panel/70">
-        <CanvasInspector
-          node={selectedNode}
-          assets={assets}
-          providers={providers}
-          onPatch={patchNodeData}
-          onDelete={deleteNode}
-          onFocusHistory={pushHistory}
-        />
-      </aside>
-
-      <KeyboardShortcutsDialog
-        open={shortcutsOpen}
-        onClose={() => setShortcutsOpen(false)}
-      />
 
       <NodeGeneratorBar
         projectId={projectId}
@@ -1461,32 +1333,10 @@ function CanvasEditor({
         beforeCreate={persistNow}
       />
 
-      {quickMenu ? (
-        <div
-          className="absolute z-50 w-64 rounded-xl border border-line-strong bg-raised p-2 shadow-[var(--shadow-dialog)]"
-          style={{ left: quickMenu.x, top: quickMenu.y }}
-          onMouseDown={(event) => event.stopPropagation()}
-          onDoubleClick={(event) => event.stopPropagation()}
-          onContextMenu={(event) => event.preventDefault()}
-        >
-          <div className="eyebrow px-2 pb-1.5 pt-1">快速添加节点</div>
-          <div className="grid max-h-[300px] grid-cols-2 gap-1 overflow-y-auto">
-            {NODE_KINDS.map((kind) => {
-              const template = NODE_TEMPLATES[kind];
-              const Icon = template.icon;
-              return (
-                <button
-                  key={kind}
-                  type="button"
-                  onClick={() => addNode(kind, quickMenu.flow)}
-                  className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-2 text-left text-xs text-fg-muted transition-colors hover:bg-elevated/60 hover:text-fg"
-                >
-                  <Icon className="h-4 w-4 shrink-0 text-accent" />
-                  <span className="truncate">{template.label}</span>
-                </button>
-              );
-            })}
-          </div>
+      {paletteOpen || quickMenu ? (
+        <CanvasMenu x={quickMenu?.x ?? 16} y={quickMenu?.y ?? 64} onDismiss={closeMenus}>
+          <NodePicker quick={Boolean(quickMenu)} onSelect={(kind) => addNode(kind, quickMenu?.flow)}>
+            {quickMenu ? (
           <div className="mt-1 space-y-1 border-t border-line pt-1">
             <button
               type="button"
@@ -1509,41 +1359,39 @@ function CanvasEditor({
               </button>
             ) : null}
           </div>
-        </div>
+            ) : null}
+          </NodePicker>
+        </CanvasMenu>
       ) : null}
 
       {nodeMenu
         ? (() => {
             if (!nodesRef.current.some((item) => item.id === nodeMenu.nodeId)) return null;
             const itemClass =
-              "flex w-full cursor-pointer items-center rounded-lg px-2.5 py-2 text-left text-xs transition-colors hover:bg-elevated/60";
+              "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors hover:bg-elevated/60";
             return (
-              <div
-                className="absolute z-50 w-52 rounded-xl border border-line-strong bg-raised p-1.5 shadow-[var(--shadow-dialog)]"
-                style={{ left: nodeMenu.x, top: nodeMenu.y }}
-                onMouseDown={(event) => event.stopPropagation()}
-                onContextMenu={(event) => event.preventDefault()}
-              >
+              <CanvasMenu x={nodeMenu.x} y={nodeMenu.y} onDismiss={closeMenus}>
+                <div className="w-52">
                 <button
                   type="button"
                   className={`${itemClass} text-fg-muted hover:text-fg`}
                   onClick={() => copyNodeToClipboard(nodeMenu.nodeId)}
                 >
-                  复制（⌘C）
+                  <CopyIcon className="size-4" />复制<span className="ml-auto text-xs text-fg-subtle">⌘/Ctrl + C</span>
                 </button>
                 <button
                   type="button"
                   className={`${itemClass} text-fg-muted hover:text-fg`}
                   onClick={() => duplicateNode(nodeMenu.nodeId, false)}
                 >
-                  创建副本
+                  <CopyIcon className="size-4" />创建副本
                 </button>
                 <button
                   type="button"
                   className={`${itemClass} text-fg-muted hover:text-fg`}
                   onClick={() => duplicateNode(nodeMenu.nodeId, true)}
                 >
-                  创建副本（保留连线）
+                  <CopyIcon className="size-4" />创建副本（保留连线）
                 </button>
                 <div className="my-1 h-px bg-line" />
                 <button
@@ -1554,13 +1402,48 @@ function CanvasEditor({
                     setNodeMenu(null);
                   }}
                 >
-                  删除节点
+                  <TrashIcon className="size-4" />删除节点
                 </button>
-              </div>
+                </div>
+              </CanvasMenu>
             );
           })()
         : null}
-    </div>
+        </div>
+        {inspectorOpen ? (
+          <aside className="w-[clamp(254px,23vw,304px)] shrink-0 border-l border-line bg-panel" aria-label="节点属性">
+            <CanvasInspector
+              node={selectedNode}
+              nodeCount={nodes.length}
+              edgeCount={edges.length}
+              assets={assets}
+              providers={providers}
+              onPatch={patchNodeData}
+              onDelete={deleteNode}
+              onFocusHistory={pushHistory}
+            />
+          </aside>
+        ) : null}
+        <Dialog
+          open={confirmStress}
+          title="向当前画布写入 10 万个节点？"
+          onClose={() => { if (!seeding) setConfirmStress(false); }}
+          footer={
+            <>
+              <Button variant="ghost" disabled={seeding} onClick={() => setConfirmStress(false)}>取消</Button>
+              <Button variant="danger" disabled={seeding || saveState === "saving" || saveState === "error"} onClick={() => void seedStress()}>
+                {seeding ? "正在写入…" : saveState === "saving" ? "正在保存…" : "开始压测"}
+              </Button>
+            </>
+          }
+        >
+          <p className="text-sm leading-6 text-fg-muted">
+            压测会保留普通节点和连线，覆盖同名的压测节点。写入后将进入大图模式，此操作无法撤销。建议在空白画布中运行。
+          </p>
+          {saveState === "error" ? <p role="alert" className="mt-3 text-xs text-danger">请先解决当前画布的保存错误。</p> : null}
+        </Dialog>
+        <KeyboardShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      </div>
     </CanvasAssetsContext.Provider>
   );
 }
@@ -1603,7 +1486,7 @@ function CanvasModeSwitch({ canvasId }: { canvasId: string }) {
   if (mode === "large") {
     return (
       <LargeCanvas
-        projectId={canvasId}
+        canvasId={canvasId}
         initialMeta={
           meta ?? { nodeCount: 0, edgeCount: 0, viewport: null, bounds: null }
         }
