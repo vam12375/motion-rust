@@ -12,6 +12,7 @@ import { BatchIcon, StoryboardIcon, PlusIcon, RefreshIcon, XIcon } from "../../s
 import { useJobUpdates } from "../jobs/useJobUpdates";
 import { Feedback, ListPlaceholder } from "../jobs/ProductionUI";
 import { BatchCard } from "./BatchCard";
+import { VideoPresetButton } from "./VideoPresetButton";
 
 interface PromptLineDraft {
   id: string;
@@ -96,16 +97,17 @@ export function BatchPage() {
     [providers],
   );
   const selectedModelEntry =
-    models.find((entry) => entry.provider.id === providerId && entry.model.id === model) ?? models[0];
+    models.find((entry) => entry.provider.id === providerId && entry.model.id === model);
 
   useEffect(() => {
     if (models.length === 0) return;
     const exists = models.some((entry) => entry.provider.id === providerId && entry.model.id === model);
-    if (!exists) {
-      setProviderId(models[0].provider.id);
-      setModel(models[0].model.id);
+    const preferred = providers[0];
+    if (!exists && preferred?.models.length && !providerId) {
+      setProviderId(preferred.id);
+      setModel(preferred.models[0].id);
     }
-  }, [models, providerId, model]);
+  }, [models, providers, providerId, model]);
   const durations = selectedModelEntry?.model.durations ?? [3, 5, 8, 10];
   const ratios = selectedModelEntry?.model.aspectRatios ?? [...ASPECT_RATIOS];
 
@@ -236,8 +238,20 @@ export function BatchPage() {
   return (
     <div className="mx-auto grid max-w-[1480px] grid-cols-[minmax(0,1.34fr)_minmax(320px,1fr)] items-start gap-4 px-5 py-6 xl:gap-5 xl:px-7">
       <section className="flex max-h-[calc(100dvh-108px)] min-w-0 flex-col rounded-xl border border-line bg-panel">
-        <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-line px-4 xl:px-5">
-          <h2 className="text-[15px] font-semibold text-fg">新建批次</h2>
+        <header className="flex h-14 shrink-0 items-center gap-1 border-b border-line px-4 xl:px-5">
+          <h2 className="mr-auto text-[15px] font-semibold text-fg">新建批次</h2>
+          <VideoPresetButton
+            providers={providers}
+            value={{ providerId, model, durationSeconds, aspectRatio }}
+            disabled={submitting || loading}
+            onApply={(params) => {
+              setProviderId(params.providerId);
+              setModel(params.model);
+              setDurationSeconds(params.durationSeconds);
+              setAspectRatio(params.aspectRatio);
+              formRef.current?.scrollTo({ top: 0 });
+            }}
+          />
           <Button variant="ghost" size="sm" onClick={() => setSection("storyboard")}>
             <StoryboardIcon className="size-4" /> 从分镜创建
           </Button>
@@ -266,7 +280,7 @@ export function BatchPage() {
           )}
           {!loading && !selectedModelEntry && (
             <div className="flex items-center justify-between gap-3 rounded-lg bg-base p-2.5 text-xs text-fg-muted">
-              尚未配置视频模型
+              {models.length ? "默认供应商未配置视频模型，请手动选择" : "尚未配置视频模型"}
               <Button size="sm" onClick={() => setSection("settings")}>
                 前往设置
               </Button>
@@ -297,8 +311,8 @@ export function BatchPage() {
               <Select
                 aria-label="服务商 / 模型"
                 value={models.length === 0 ? "" : `${providerId}::${model}`}
-                disabled={!selectedModelEntry}
-                placeholder="请先在「设置」配置模型服务商"
+                disabled={!models.length}
+                placeholder={models.length ? "选择供应商和模型" : "请先在「设置」配置模型服务商"}
                 options={models.map((entry) => ({
                   value: `${entry.provider.id}::${entry.model.id}`,
                   label: entry.model.label,
