@@ -1,140 +1,30 @@
 import { useState } from "react";
 import { defaultAspectRatio, useAppStore } from "../../app/store";
-import { aspectRatioValue, type Project } from "../../shared/bridge/types";
+import hero from "../../assets/afterglow.webp";
+import type { Project } from "../../shared/bridge/types";
 import { formatDateTime } from "../../shared/format";
-import { useReveal } from "../../shared/motion";
+import { AssetThumbnail } from "../../shared/ui/AssetThumbnail";
 import { Button } from "../../shared/ui/Button";
-import { CropMarks } from "../../shared/ui/CropMarks";
-import {
-  FolderIcon,
-  LogoMark,
-  PencilIcon,
-  PlayIcon,
-  PlusIcon,
-  TrashIcon,
-} from "../../shared/ui/icons";
+import { SearchInput, ViewSwitch, type LibraryView } from "../../shared/ui/LibraryControls";
+import { LibraryItem, LibraryItems } from "../../shared/ui/LibraryItem";
+import { ThemeSwitch } from "../../shared/ui/ThemeSwitch";
+import { ArrowLeftIcon, DriveIcon, FrameIcon, LogoMark, PlusIcon, SettingsIcon } from "../../shared/ui/icons";
+import { SettingsPage } from "../settings/SettingsPage";
 import { DeleteProjectDialog } from "./DeleteProjectDialog";
 import { ProjectFormDialog } from "./ProjectFormDialog";
+import { StartOptions, type StartMode } from "./StartOptions";
 
-function Perforations() {
-  return (
-    <div
-      className="flex items-center justify-between px-2.5 py-1.5"
-      aria-hidden="true"
-    >
-      {Array.from({ length: 14 }).map((_, index) => (
-        <span
-          key={index}
-          className="h-1.5 w-2.5 rounded-[2px] bg-base shadow-[inset_0_1px_0_var(--perf-shadow)]"
-        />
-      ))}
+function ProjectCover({ project }: { project: Project }) {
+  const hue = [...project.id].reduce((acc, ch) => acc + ch.charCodeAt(0), 0) % 360;
+  const fallback = (
+    <div className="grid-paper flex size-full items-center justify-center"
+      style={{ backgroundColor: `color-mix(in srgb, hsl(${hue} 75% 62%) 15%, var(--color-panel))` }}>
+      <FrameIcon className="size-[26%] text-fg-muted" />
     </div>
   );
-}
-
-function WelcomeEmpty({ onCreate }: { onCreate: () => void }) {
-  return (
-    <div
-      data-reveal
-      className="grid-paper relative mt-8 flex min-h-[420px] flex-col items-center justify-center overflow-hidden rounded-2xl border border-dashed border-line-strong px-8 text-center"
-    >
-      <CropMarks className="border-line-strong" />
-      <div className="flex h-16 w-16 items-center justify-center rounded-2xl border border-accent/30 bg-accent/10 text-accent">
-        <FolderIcon className="h-7 w-7" />
-      </div>
-      <div className="mt-6 font-display text-4xl italic leading-none text-fg">
-        Empty reel
-      </div>
-      <p className="mt-4 max-w-sm text-sm leading-7 text-fg-muted">
-        新建一个项目，开始整理创意、角色、场景与分镜。项目数据与素材默认保存在本机。
-      </p>
-      <Button variant="primary" className="mt-7" onClick={onCreate}>
-        <PlusIcon className="h-4 w-4" />
-        新建第一个项目
-      </Button>
-    </div>
-  );
-}
-
-function ProjectCard({
-  project,
-  index,
-  onOpen,
-  onEdit,
-  onDelete,
-}: {
-  project: Project;
-  index: number;
-  onOpen: () => void;
-  onEdit: () => void;
-  onDelete: () => void;
-}) {
-  return (
-    <article
-      data-reveal
-      onClick={onOpen}
-      className="group relative flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-line bg-panel transition-[border-color,transform,box-shadow] duration-300 hover:-translate-y-1 hover:border-accent/45 hover:shadow-[var(--shadow-card-hover)]"
-    >
-      <Perforations />
-
-      <div className="grid-paper relative mx-2.5 flex h-36 items-center justify-center overflow-hidden rounded-lg border border-line/70 bg-base">
-        <CropMarks className="border-accent/40 opacity-0 transition-opacity duration-300 group-hover:opacity-100" />
-        <div
-          className="flex items-center justify-center rounded-sm border border-accent/45 bg-accent/[0.07] transition-transform duration-500 group-hover:scale-[1.05]"
-          style={{
-            aspectRatio: aspectRatioValue(project.aspectRatio),
-            height: "58%",
-          }}
-        >
-          <PlayIcon className="h-3.5 w-3.5 text-accent/80" />
-        </div>
-        <span className="num absolute left-2.5 top-2 font-mono text-[10px] tracking-[0.12em] text-fg-subtle">
-          {String(index + 1).padStart(2, "0")}
-        </span>
-        <span className="chip border-line bg-panel/80 text-fg-muted backdrop-blur-sm">
-          {project.aspectRatio}
-        </span>
-        <span className="absolute bottom-2 left-2.5 font-mono text-[10px] uppercase tracking-[0.14em] text-accent opacity-0 transition-opacity duration-300 group-hover:opacity-100">
-          打开 →
-        </span>
-      </div>
-
-      <Perforations />
-
-      <div className="flex flex-1 flex-col gap-2.5 px-4 pb-4 pt-1">
-        <h2 className="truncate text-sm font-medium text-fg">{project.name}</h2>
-        <div className="flex items-center justify-between gap-2">
-          <p className="meta-text num text-fg-subtle">
-            更新于 {formatDateTime(project.updatedAt)}
-          </p>
-          <div className="flex items-center gap-0.5">
-            <button
-              type="button"
-              aria-label="编辑项目"
-              onClick={(event) => {
-                event.stopPropagation();
-                onEdit();
-              }}
-              className="cursor-pointer rounded-full p-1.5 text-fg-subtle transition-colors hover:bg-elevated hover:text-fg"
-            >
-              <PencilIcon className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              aria-label="删除项目"
-              onClick={(event) => {
-                event.stopPropagation();
-                onDelete();
-              }}
-              className="cursor-pointer rounded-full p-1.5 text-fg-subtle transition-colors hover:bg-elevated hover:text-danger"
-            >
-              <TrashIcon className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
-      </div>
-    </article>
-  );
+  return project.coverAssetId ? (
+    <AssetThumbnail asset={{ id: project.coverAssetId, name: project.name }} className="size-full" fallback={fallback} />
+  ) : fallback;
 }
 
 export function WelcomePage() {
@@ -144,111 +34,95 @@ export function WelcomePage() {
   const createProject = useAppStore((state) => state.createProject);
   const updateProject = useAppStore((state) => state.updateProject);
   const deleteProject = useAppStore((state) => state.deleteProject);
-
-  const rootRef = useReveal<HTMLDivElement>();
-
-  const [createOpen, setCreateOpen] = useState(false);
+  const setSection = useAppStore((state) => state.setSection);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [start, setStart] = useState<StartMode | null>(null);
   const [editing, setEditing] = useState<Project | null>(null);
   const [deleting, setDeleting] = useState<Project | null>(null);
+  const [view, setView] = useState<LibraryView>("grid");
+  const [query, setQuery] = useState("");
+  const empty = projects.length === 0;
+  const visible = projects.filter((project) => project.name.toLowerCase().includes(query.trim().toLowerCase()));
 
   return (
-    <div ref={rootRef} className="app-atmosphere relative flex h-full flex-col overflow-hidden bg-base">
-      <header className="relative z-10 flex shrink-0 items-center justify-between px-10 pb-6 pt-7">
-        <div data-reveal className="flex items-center gap-3">
-          <LogoMark className="logo-glow h-10 w-10" />
-          <div>
-            <div className="font-display text-[26px] italic leading-none tracking-tight text-fg">
-              Motion Rust
-            </div>
-            <div className="mt-1.5 font-mono text-[10px] uppercase tracking-[0.2em] text-fg-subtle">
-              Local AI video workbench
-            </div>
+    <div className="flex h-full flex-col bg-base">
+      <header className="shrink-0 border-b border-line bg-panel">
+        <div className="mx-auto flex h-[68px] max-w-[1504px] items-center justify-between px-[5%]">
+          <div className="flex items-center gap-2.5">
+            <LogoMark className="size-8" />
+            <span className="text-[21px] font-bold tracking-[-0.045em]">Motion Rust</span>
+            <span className="mx-2 h-4 w-px bg-line-strong" />
+            <span className="text-sm font-medium text-fg-muted">{settingsOpen ? "设置" : "项目库"}</span>
           </div>
-        </div>
-        <div data-reveal>
-          <Button variant="primary" onClick={() => setCreateOpen(true)}>
-            <PlusIcon className="h-4 w-4" />
-            新建项目
-          </Button>
+          <div className="flex items-center gap-4">
+            {settingsOpen ? (
+              <Button variant="ghost" size="sm" onClick={() => setSettingsOpen(false)}><ArrowLeftIcon className="size-4" />返回项目库</Button>
+            ) : (
+              <>
+                <span className="flex items-center gap-1.5 text-[13px] text-fg-subtle"><DriveIcon className="size-4" />本地存储</span>
+                <ThemeSwitch />
+                <button type="button" aria-label="设置" title="设置" className="icon-button" onClick={() => setSettingsOpen(true)}>
+                  <SettingsIcon className="size-4.5" />
+                </button>
+              </>
+            )}
+          </div>
         </div>
       </header>
-
-      <main className="relative z-10 min-h-0 flex-1 overflow-y-auto px-10 pb-12">
-        <div className="mx-auto max-w-6xl">
-          <div className="flex items-end justify-between gap-6 border-b border-line pb-6">
-            <div>
-              <div data-reveal className="eyebrow">
-                Project library / 本地项目
-              </div>
-              <h1
-                data-reveal
-                className="mt-3 text-[28px] font-semibold tracking-tight text-fg"
-              >
-                你的项目
+      {settingsOpen ? (
+        <main className="min-h-0 flex-1 overflow-y-auto"><SettingsPage /></main>
+      ) : (
+        <main className="min-h-0 flex-1 overflow-y-auto">
+          <div className="mx-auto max-w-[1504px] px-[5%] pt-[clamp(24px,4vh,52px)] pb-10">
+            <div className={`relative isolate flex flex-col items-start justify-center overflow-hidden rounded-[20px] bg-[#161a3f] px-[5%] text-white ${empty ? "h-[clamp(284px,40vh,416px)]" : "h-[clamp(190px,28vh,304px)]"}`}>
+              <img src={hero} alt="" className="absolute inset-0 -z-10 size-full object-cover object-[70%_55%]" />
+              <div className="flex items-center gap-3 font-mono text-[11px] font-medium tracking-[.16em] text-[#d1d7ff]"><span className="h-px w-6 bg-current" />AI VIDEO STUDIO</div>
+              <h1 className={`mt-3 font-semibold tracking-tight ${empty ? "text-[clamp(32px,3.2vw,48px)]" : "text-3xl"}`}>
+                {empty ? "创建你的第一个项目" : "视频创作工作台"}
               </h1>
-              <p data-reveal className="mt-2 text-sm text-fg-muted">
-                创意、角色、分镜与生成任务都保存在这台电脑上。
-              </p>
+              {empty && <p className="mt-2 text-[15px] leading-6 text-[#e0e3ff]">从构思、分镜到剪辑，在这里完成你的短片。</p>}
+              <button type="button" className={`flex h-10 cursor-pointer items-center gap-2 rounded-[9px] bg-white px-5 text-sm font-semibold text-[#1a1e39] shadow-sm transition hover:-translate-y-0.5 hover:bg-[#edefff] focus-visible:outline-white active:translate-y-0 ${empty ? "mt-7" : "mt-5"}`} onClick={() => setStart("canvas")}>
+                <PlusIcon className="size-4.5" />新建项目
+              </button>
             </div>
-            <div data-reveal className="flex items-end gap-3 pb-1">
-              <span className="font-display text-[64px] leading-[0.8] text-fg">
-                {String(projects.length).padStart(2, "0")}
-              </span>
-              <span className="pb-1 font-mono text-[10px] uppercase leading-relaxed tracking-[0.16em] text-fg-subtle">
-                local
-                <br />
-                reels
-              </span>
-            </div>
+            {empty ? <StartOptions onStart={setStart} /> : (
+              <section className="mt-8">
+                <div className="mb-5 flex items-center justify-between gap-4">
+                  <h2 className="flex items-center gap-2 text-lg font-semibold">我的项目 <span className="num rounded-md bg-elevated px-2 text-xs leading-5 text-fg-muted">{projects.length}</span></h2>
+                  <div className="flex items-center gap-3">
+                    <SearchInput value={query} onChange={setQuery} placeholder="搜索项目" />
+                    <ViewSwitch value={view} onChange={setView} />
+                  </div>
+                </div>
+                {visible.length ? (
+                  <LibraryItems view={view}>
+                    {visible.map((project) => (
+                      <LibraryItem
+                        key={project.id} view={view} name={project.name} kind="项目" badge={project.aspectRatio}
+                        meta={`更新于 ${formatDateTime(project.updatedAt)}`} preview={<ProjectCover project={project} />}
+                        onOpen={() => void openProject(project.id)} onEdit={() => setEditing(project)} onDelete={() => setDeleting(project)}
+                      />
+                    ))}
+                  </LibraryItems>
+                ) : (
+                  <div className="py-14 text-center text-sm text-fg-muted">没有找到匹配的项目 <Button variant="ghost" size="sm" onClick={() => setQuery("")}>显示全部</Button></div>
+                )}
+              </section>
+            )}
           </div>
-
-          {projects.length === 0 ? (
-            <WelcomeEmpty onCreate={() => setCreateOpen(true)} />
-          ) : (
-            <div className="mt-8 grid grid-cols-1 gap-5 sm:grid-cols-2 xl:grid-cols-3">
-              {projects.map((project, index) => (
-                <ProjectCard
-                  key={project.id}
-                  project={project}
-                  index={index}
-                  onOpen={() => void openProject(project.id)}
-                  onEdit={() => setEditing(project)}
-                  onDelete={() => setDeleting(project)}
-                />
-              ))}
-            </div>
-          )}
-        </div>
-      </main>
-
-      <ProjectFormDialog
-        open={createOpen}
-        mode="create"
-        defaultAspectRatio={defaultRatio}
-        onClose={() => setCreateOpen(false)}
-        onSubmit={createProject}
+        </main>
+      )}
+      <ProjectFormDialog open={start !== null} mode="create" defaultAspectRatio={defaultRatio}
+        onClose={() => setStart(null)}
+        onSubmit={async (input) => {
+          const created = await createProject(input);
+          if (created && start) setSection(start);
+          return created;
+        }}
       />
-
-      <ProjectFormDialog
-        open={editing !== null}
-        mode="edit"
-        initial={
-          editing
-            ? { name: editing.name, aspectRatio: editing.aspectRatio }
-            : null
-        }
-        defaultAspectRatio={defaultRatio}
-        onClose={() => setEditing(null)}
-        onSubmit={async (input) =>
-          editing ? updateProject(editing.id, input) : false
-        }
-      />
-
-      <DeleteProjectDialog
-        project={deleting}
-        onClose={() => setDeleting(null)}
-        onConfirm={deleteProject}
-      />
+      <ProjectFormDialog open={!!editing} mode="edit" initial={editing} defaultAspectRatio={defaultRatio}
+        onClose={() => setEditing(null)} onSubmit={async (input) => editing ? updateProject(editing.id, input) : false} />
+      <DeleteProjectDialog project={deleting} onClose={() => setDeleting(null)} onConfirm={deleteProject} />
     </div>
   );
 }
