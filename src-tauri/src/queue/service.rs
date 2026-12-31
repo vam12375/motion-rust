@@ -203,10 +203,14 @@ impl QueueService {
 
     fn try_begin(self: &Arc<Self>, job_id: &str) -> Option<InFlight> {
         let job_id = job_id.to_string();
-        self.in_flight.lock().ok()?.insert(job_id.clone()).then(|| InFlight {
-            service: Arc::clone(self),
-            job_id,
-        })
+        self.in_flight
+            .lock()
+            .ok()?
+            .insert(job_id.clone())
+            .then(|| InFlight {
+                service: Arc::clone(self),
+                job_id,
+            })
     }
 
     async fn dispatch_queued(self: &Arc<Self>) -> AppResult<()> {
@@ -221,10 +225,16 @@ impl QueueService {
         let mut counts: HashMap<String, i64> = counts;
 
         for mut job in queued {
-            let Some(flight) = self.try_begin(&job.id) else { continue; };
+            let Some(flight) = self.try_begin(&job.id) else {
+                continue;
+            };
             let Some(provider) = registry::get(&job.provider_id) else {
-                self.fail_job(&job, "provider_unknown", "该供应商已删除或不可用，请重新选择供应商并创建任务")
-                    .await?;
+                self.fail_job(
+                    &job,
+                    "provider_unknown",
+                    "该供应商已删除或不可用，请重新选择供应商并创建任务",
+                )
+                .await?;
                 continue;
             };
 
@@ -235,7 +245,8 @@ impl QueueService {
             }
 
             let id = job.id.clone();
-            let attempt = self.db
+            let attempt = self
+                .db
                 .call(move |conn| repository::mark_submitting(conn, &id))
                 .await?;
             if attempt == 0 {
@@ -255,9 +266,10 @@ impl QueueService {
                             return Ok(None);
                         }
                         let root = project_root(conn, &pid)?;
-                        let image = asset_id.as_deref().map(|id| {
-                            crate::providers::reference::resolve(conn, &pid, &root, id)
-                        }).transpose()?;
+                        let image = asset_id
+                            .as_deref()
+                            .map(|id| crate::providers::reference::resolve(conn, &pid, &root, id))
+                            .transpose()?;
                         Ok(Some((root, image)))
                     }
                 })
@@ -283,20 +295,16 @@ impl QueueService {
             let service = Arc::clone(self);
             tauri::async_runtime::spawn(async move {
                 let _flight = flight;
-                let outcome = tokio::time::timeout(
-                    Duration::from_secs(90),
-                    provider.submit(&ctx, &request),
-                )
-                .await;
+                let outcome =
+                    tokio::time::timeout(Duration::from_secs(90), provider.submit(&ctx, &request))
+                        .await;
                 match outcome {
                     Ok(Ok(remote_id)) => {
                         let id = job.id.clone();
                         let remote_for_db = remote_id.clone();
                         match service
                             .db
-                            .call(move |conn| {
-                                repository::mark_running(conn, &id, &remote_for_db)
-                            })
+                            .call(move |conn| repository::mark_running(conn, &id, &remote_for_db))
                             .await
                         {
                             Ok(true) => service.notify_project(&job.project_id),
@@ -369,13 +377,17 @@ impl QueueService {
             let _ = self.fail_job(job, &failure.error_type, &message).await;
             return;
         }
-        let _ = self.fail_job(job, &failure.error_type, &failure.message).await;
+        let _ = self
+            .fail_job(job, &failure.error_type, &failure.message)
+            .await;
     }
 
     async fn process_active(self: &Arc<Self>) -> AppResult<()> {
         let active = self.db.call(|conn| repository::active_jobs(conn)).await?;
         for job in active {
-            let Some(flight) = self.try_begin(&job.id) else { continue; };
+            let Some(flight) = self.try_begin(&job.id) else {
+                continue;
+            };
             let service = Arc::clone(self);
             let job_id = job.id.clone();
             tauri::async_runtime::spawn(async move {
@@ -415,8 +427,12 @@ impl QueueService {
 
     async fn process_job(&self, job: Job) -> AppResult<()> {
         let Some(provider) = registry::get(&job.provider_id) else {
-            self.fail_job(&job, "provider_unknown", "该供应商已删除或不可用，请重新选择供应商并创建任务")
-                .await?;
+            self.fail_job(
+                &job,
+                "provider_unknown",
+                "该供应商已删除或不可用，请重新选择供应商并创建任务",
+            )
+            .await?;
             return Ok(());
         };
 
@@ -448,9 +464,7 @@ impl QueueService {
                 .await?;
             if let Some(shot_id) = job.shot_id.clone() {
                 self.db
-                    .call(move |conn| {
-                        repository::update_shot_status(conn, &shot_id, "draft", None)
-                    })
+                    .call(move |conn| repository::update_shot_status(conn, &shot_id, "draft", None))
                     .await?;
             }
             self.notify_project(&job.project_id);
@@ -478,11 +492,8 @@ impl QueueService {
             .await;
             match polled {
                 Err(_) => {
-                    self.handle_poll_failure(
-                        &job,
-                        ProviderFailure::new("network", "查询任务超时"),
-                    )
-                    .await?;
+                    self.handle_poll_failure(&job, ProviderFailure::new("network", "查询任务超时"))
+                        .await?;
                     return Ok(());
                 }
                 Ok(Err(failure)) => {
@@ -493,8 +504,7 @@ impl QueueService {
                     let interval = provider.info().poll_interval_ms.max(250);
                     let next_at = iso_after_ms(interval);
                     let id = job.id.clone();
-                    let should_emit =
-                        (progress - job.progress).abs() >= 0.04 || progress >= 0.9;
+                    let should_emit = (progress - job.progress).abs() >= 0.04 || progress >= 0.9;
                     self.db
                         .call(move |conn| {
                             if should_emit {
@@ -579,19 +589,29 @@ impl QueueService {
                             self.db
                                 .call(move |conn| {
                                     let tx = conn.transaction()?;
-                                    let asset = assets_service::insert_prepared_row(&tx, &db_root, row)?;
+                                    let asset =
+                                        assets_service::insert_prepared_row(&tx, &db_root, row)?;
                                     if !repository::mark_succeeded(&tx, &id, &rel, &asset.id)? {
                                         return Ok(None);
                                     }
                                     let attached = if let Some(node) = canvas_node {
                                         crate::canvas::service::attach_asset(
-                                            &tx, &asset.project_id, &node, &asset.id, &asset.name,
+                                            &tx,
+                                            &asset.project_id,
+                                            &node,
+                                            &asset.id,
+                                            &asset.name,
                                         )?
                                     } else {
                                         false
                                     };
                                     if let Some(shot) = shot {
-                                        repository::update_shot_status(&tx, &shot, "done", Some(&asset.id))?;
+                                        repository::update_shot_status(
+                                            &tx,
+                                            &shot,
+                                            "done",
+                                            Some(&asset.id),
+                                        )?;
                                     }
                                     tx.commit()?;
                                     Ok(Some((asset, attached)))
@@ -599,9 +619,7 @@ impl QueueService {
                                 .await
                         }
                         Ok(Err(err)) => Err(err),
-                        Err(err) => {
-                            Err(AppError::Internal(format!("素材登记线程失败：{err}")))
-                        }
+                        Err(err) => Err(AppError::Internal(format!("素材登记线程失败：{err}"))),
                     };
 
                     match asset_result {
@@ -753,7 +771,9 @@ mod tests {
     fn cancel_and_retry_state_transitions() {
         let (db, project_id, root) = setup();
         let job = new_job(&project_id, "测试提示词");
-        let created = db.with_conn(|conn| repository::insert_job(conn, &job)).unwrap();
+        let created = db
+            .with_conn(|conn| repository::insert_job(conn, &job))
+            .unwrap();
         assert_eq!(created.status, "queued");
 
         let canceled = db
@@ -773,7 +793,9 @@ mod tests {
     fn recover_marks_interrupted_submit_as_unknown() {
         let (db, project_id, root) = setup();
         let job = new_job(&project_id, "测试");
-        let created = db.with_conn(|conn| repository::insert_job(conn, &job)).unwrap();
+        let created = db
+            .with_conn(|conn| repository::insert_job(conn, &job))
+            .unwrap();
         db.with_conn(|conn| {
             repository::mark_submitting(conn, &created.id)?;
             let changed = repository::recover_interrupted(conn)?;
@@ -787,12 +809,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    async fn wait_for_status(
-        db: &Db,
-        job_id: &str,
-        expected: &[&str],
-        timeout_ms: u64,
-    ) -> Job {
+    async fn wait_for_status(db: &Db, job_id: &str, expected: &[&str], timeout_ms: u64) -> Job {
         let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             let job = db
@@ -822,7 +839,9 @@ mod tests {
         let (db, project_id, root) = setup();
         let service = Arc::new(QueueService::new(db.clone(), Arc::new(|_, _| {})));
         let job = new_job(&project_id, "一段演示镜头");
-        let created = db.with_conn(|conn| repository::insert_job(conn, &job)).unwrap();
+        let created = db
+            .with_conn(|conn| repository::insert_job(conn, &job))
+            .unwrap();
 
         tauri::async_runtime::block_on(async {
             // 派发（提交在后台任务中执行）
@@ -842,7 +861,11 @@ mod tests {
             .unwrap();
             service.tick().await.unwrap();
             let finished = wait_for_status(&db, &created.id, &["succeeded", "failed"], 5_000).await;
-            assert_eq!(finished.status, "succeeded", "错误信息：{:?}", finished.error_message);
+            assert_eq!(
+                finished.status, "succeeded",
+                "错误信息：{:?}",
+                finished.error_message
+            );
             assert!(finished.output_asset_id.is_some());
             let assets = db
                 .with_conn(|conn| assets_service::list(conn, &project_id))
@@ -890,7 +913,9 @@ mod tests {
         let service = Arc::new(QueueService::new(db.clone(), Arc::new(|_, _| {})));
         let mut job = new_job(&project_id, "海边日落");
         job.canvas_node_id = Some("gen-1".into());
-        let created = db.with_conn(|conn| repository::insert_job(conn, &job)).unwrap();
+        let created = db
+            .with_conn(|conn| repository::insert_job(conn, &job))
+            .unwrap();
         tauri::async_runtime::block_on(async {
             service.tick().await.unwrap();
             let running = wait_for_status(&db, &created.id, &["running"], 3_000).await;
@@ -906,7 +931,11 @@ mod tests {
             .unwrap();
             service.tick().await.unwrap();
             let finished = wait_for_status(&db, &created.id, &["succeeded", "failed"], 5_000).await;
-            assert_eq!(finished.status, "succeeded", "错误：{:?}", finished.error_message);
+            assert_eq!(
+                finished.status, "succeeded",
+                "错误：{:?}",
+                finished.error_message
+            );
         });
         let graph = db
             .with_conn(|conn| crate::canvas::service::load(conn, &canvas_id))
@@ -949,7 +978,9 @@ mod tests {
     fn conditional_transitions_respect_cancel() {
         let (db, project_id, root) = setup();
         let job = new_job(&project_id, "取消竞态");
-        let created = db.with_conn(|conn| repository::insert_job(conn, &job)).unwrap();
+        let created = db
+            .with_conn(|conn| repository::insert_job(conn, &job))
+            .unwrap();
         db.with_conn(|conn| {
             repository::mark_submitting(conn, &created.id)?;
             // 提交阶段被取消
@@ -958,7 +989,13 @@ mod tests {
             // 迟到的提交结果不能把任务覆盖回 running
             let moved = repository::mark_running(conn, &created.id, "remote-1")?;
             assert!(!moved);
-            repository::requeue_after_failure(conn, &created.id, "network", "timeout", &iso_after_ms(500))?;
+            repository::requeue_after_failure(
+                conn,
+                &created.id,
+                "network",
+                "timeout",
+                &iso_after_ms(500),
+            )?;
             assert_eq!(repository::mark_submitting(conn, &created.id)?, 0);
             let after = repository::get_job(conn, &created.id)?;
             assert_eq!(after.status, "canceled");

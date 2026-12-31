@@ -34,7 +34,11 @@ pub fn load_clips(conn: &Connection, project_id: &str) -> AppResult<Vec<Timeline
             .and_then(|value| value["duration"].as_f64());
         let read_frames = |index: usize| {
             serde_json::from_str(&row.get::<_, String>(index)?).map_err(|err| {
-                rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(err))
+                rusqlite::Error::FromSqlConversionFailure(
+                    index,
+                    rusqlite::types::Type::Text,
+                    Box::new(err),
+                )
             })
         };
         Ok(TimelineClip {
@@ -50,7 +54,11 @@ pub fn load_clips(conn: &Connection, project_id: &str) -> AppResult<Vec<Timeline
             volume_keyframes: read_frames(16)?,
             opacity_keyframes: read_frames(17)?,
             transform: serde_json::from_str(&row.get::<_, String>(18)?).map_err(|err| {
-                rusqlite::Error::FromSqlConversionFailure(18, rusqlite::types::Type::Text, Box::new(err))
+                rusqlite::Error::FromSqlConversionFailure(
+                    18,
+                    rusqlite::types::Type::Text,
+                    Box::new(err),
+                )
             })?,
             text_content: row.get(9)?,
             label: row.get(10)?,

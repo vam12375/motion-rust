@@ -159,7 +159,10 @@ fn canvas_storyboard_and_batch_commands_over_ipc() {
     });
     let res = get_ipc_response(
         &webview,
-        request("canvas_save", json!({ "canvasId": canvas_id, "graph": graph })),
+        request(
+            "canvas_save",
+            json!({ "canvasId": canvas_id, "graph": graph }),
+        ),
     )
     .unwrap();
     let _: Value = res.deserialize().unwrap();
@@ -184,10 +187,14 @@ fn canvas_storyboard_and_batch_commands_over_ipc() {
     ] {
         let res = get_ipc_response(
             &webview,
-            request("canvas_selection_edges", json!({
-                "canvasId": canvas_id, "nodeIds": ids, "includeExternal": external
-            })),
-        ).unwrap();
+            request(
+                "canvas_selection_edges",
+                json!({
+                    "canvasId": canvas_id, "nodeIds": ids, "includeExternal": external
+                }),
+            ),
+        )
+        .unwrap();
         let edges: Vec<Value> = res.deserialize().unwrap();
         assert_eq!(edges.len(), count);
         if count == 1 {
@@ -233,32 +240,37 @@ fn canvas_storyboard_and_batch_commands_over_ipc() {
     assert_eq!(detail["jobs"].as_array().unwrap().len(), 1);
     let batch_id = detail["id"].as_str().unwrap().to_string();
 
+    let res = get_ipc_response(&webview, request("providers_list", json!({}))).unwrap();
+    let providers: Value = res.deserialize().unwrap();
+    assert!(
+        providers
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == "mock")
+    );
+    assert!(
+        providers
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == "tokon")
+    );
+
     let res = get_ipc_response(
         &webview,
-        request("providers_list", json!({})),
+        request("jobs_list", json!({ "projectId": project_id })),
     )
     .unwrap();
-    let providers: Value = res.deserialize().unwrap();
-    assert!(providers.as_array().unwrap().iter().any(|item| item["id"] == "mock"));
-    assert!(providers.as_array().unwrap().iter().any(|item| item["id"] == "tokon"));
-
-    let res = get_ipc_response(&webview, request("jobs_list", json!({ "projectId": project_id }))).unwrap();
     let jobs: Value = res.deserialize().unwrap();
     assert_eq!(jobs.as_array().unwrap().len(), 1);
 
-    let res = get_ipc_response(
-        &webview,
-        request("batch_cancel", json!({ "id": batch_id })),
-    )
-    .unwrap();
+    let res =
+        get_ipc_response(&webview, request("batch_cancel", json!({ "id": batch_id }))).unwrap();
     let canceled: Value = res.deserialize().unwrap();
     assert_eq!(canceled["counts"]["canceled"], 1);
 
-    let res = get_ipc_response(
-        &webview,
-        request("queue_status", json!({})),
-    )
-    .unwrap();
+    let res = get_ipc_response(&webview, request("queue_status", json!({}))).unwrap();
     let status: Value = res.deserialize().unwrap();
     assert_eq!(status["paused"], false);
 
@@ -295,12 +307,19 @@ fn audio_waveform_and_timeline_keyframes_over_ipc() {
         path.to_string_lossy().into_owned(),
     ])
     .unwrap();
-    let assets = invoke("assets_import", json!({ "projectId": id, "sourcePaths": [path] }));
+    let assets = invoke(
+        "assets_import",
+        json!({ "projectId": id, "sourcePaths": [path] }),
+    );
     let asset = &assets[0]["id"];
     let waveform = invoke("asset_waveform", json!({ "id": asset }));
     let peaks = waveform.as_array().unwrap();
     assert_eq!(peaks.len(), 100);
-    assert!(peaks.iter().all(|p| (0.0..=1.0).contains(&p.as_f64().unwrap())));
+    assert!(
+        peaks
+            .iter()
+            .all(|p| (0.0..=1.0).contains(&p.as_f64().unwrap()))
+    );
     let frames = json!([{ "time": 0.0, "value": 0.1 }, { "time": 0.8, "value": 1.0 }]);
     let mut input = json!({ "projectId": id, "input": { "clips": [{
         "id": "audio", "projectId": id, "assetId": asset, "track": "audio",
@@ -501,18 +520,33 @@ fn gateway_routes_and_openai_images_over_ipc() {
     let image_url = format!("http://{}/image.png", cdn.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let mut png = Vec::new();
-        png::Encoder::new(&mut png, 1, 1).write_header().unwrap().write_image_data(&[0]).unwrap();
+        png::Encoder::new(&mut png, 1, 1)
+            .write_header()
+            .unwrap()
+            .write_image_data(&[0])
+            .unwrap();
         for (path, response) in [
             ("get /v1/models", json!({"data":[{"id":"image-a"}]})),
-            ("post /v1/chat/completions", json!({"choices":[{"message":{"content":"ok"}}]})),
-            ("post /v1/messages", json!({"content":[{"type":"text","text":"reply"}]})),
-            ("post /v1/images/generations", json!({"data":[{"url":image_url}]})),
+            (
+                "post /v1/chat/completions",
+                json!({"choices":[{"message":{"content":"ok"}}]}),
+            ),
+            (
+                "post /v1/messages",
+                json!({"content":[{"type":"text","text":"reply"}]}),
+            ),
+            (
+                "post /v1/images/generations",
+                json!({"data":[{"url":image_url}]}),
+            ),
             ("get /image.png", Value::Null),
         ] {
             let is_cdn = response.is_null();
             let listener = if is_cdn { &cdn } else { &relay };
             let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
             let mut reader = BufReader::new(&stream);
             let mut headers = String::new();
             while !headers.ends_with("\r\n\r\n") {
@@ -527,61 +561,128 @@ fn gateway_routes_and_openai_images_over_ipc() {
                 assert!(headers.contains("authorization: bearer test-connection-key"));
             }
             if path.starts_with("post") {
-                let len: usize = headers.lines().find_map(|line| line.strip_prefix("content-length: ")).unwrap().parse().unwrap();
+                let len: usize = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
                 let mut body = vec![0; len];
                 reader.read_exact(&mut body).unwrap();
                 let payload: Value = serde_json::from_slice(&body).unwrap();
-                let model = if path.ends_with("generations") { "image-a" }
-                    else if path.ends_with("messages") { "text-b" } else { "text-a" };
+                let model = if path.ends_with("generations") {
+                    "image-a"
+                } else if path.ends_with("messages") {
+                    "text-b"
+                } else {
+                    "text-a"
+                };
                 assert_eq!(payload["model"], model);
             }
-            let (mime, bytes) = if is_cdn { ("image/png", png.clone()) } else { ("application/json", response.to_string().into_bytes()) };
+            let (mime, bytes) = if is_cdn {
+                ("image/png", png.clone())
+            } else {
+                ("application/json", response.to_string().into_bytes())
+            };
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
             stream.write_all(&bytes).unwrap();
         }
     });
     let (app, temp) = build_app();
-    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
     let send = |cmd: &str, args: Value| get_ipc_response(&webview, request(cmd, args));
     let run = |cmd: &str, args: Value| -> Value { send(cmd, args).unwrap().deserialize().unwrap() };
     let old = run("gateway_list", json!({}));
     assert_eq!(old["providers"][0]["imageApi"], "async");
-    let provider = run("gateway_set_config", json!({"input": {
-        "id":"", "displayName":"图片上游", "baseUrl":url, "apiKey":"test-connection-key",
-        "textModelOpenai":"text-a", "textModelAnthropic":"text-b", "imageModel":"image-a", "imageApi":"openai"
-    }}));
+    let provider = run(
+        "gateway_set_config",
+        json!({"input": {
+            "id":"", "displayName":"图片上游", "baseUrl":url, "apiKey":"test-connection-key",
+            "textModelOpenai":"text-a", "textModelAnthropic":"text-b", "imageModel":"image-a", "imageApi":"openai"
+        }}),
+    );
     let id = &provider["id"];
     assert!(id.is_string());
     assert_eq!(provider["hasKey"], true);
     assert!(!provider.to_string().contains("test-connection-key"));
-    run("gateway_set_routes", json!({"routes":{"openai":id,"anthropic":id,"image":id,"video":"tokon"}}));
+    run(
+        "gateway_set_routes",
+        json!({"routes":{"openai":id,"anthropic":id,"image":id,"video":"tokon"}}),
+    );
     assert!(send("gateway_delete", json!({"id":id})).is_err());
     assert_eq!(run("gateway_list", json!({}))["routes"]["image"], *id);
     assert_eq!(run("gateway_get_config", json!({}))["id"], "tokon");
-    assert_eq!(run("gateway_fetch_models", json!({"providerId":id}))[0]["id"], "image-a");
-    assert_eq!(run("gateway_test_text", json!({"protocol":"openai"}))["reply"], "ok");
-    assert_eq!(run("gateway_test_text", json!({"protocol":"anthropic","providerId":id}))["reply"], "reply");
-    let project = run("project_create", json!({"input":{"name":"IPC 图片","aspectRatio":"1:1"}}));
-    let images = run("gateway_generate_image", json!({"projectId":project["id"],"input":{"prompt":"rain"}}));
+    assert_eq!(
+        run("gateway_fetch_models", json!({"providerId":id}))[0]["id"],
+        "image-a"
+    );
+    assert_eq!(
+        run("gateway_test_text", json!({"protocol":"openai"}))["reply"],
+        "ok"
+    );
+    assert_eq!(
+        run(
+            "gateway_test_text",
+            json!({"protocol":"anthropic","providerId":id})
+        )["reply"],
+        "reply"
+    );
+    let project = run(
+        "project_create",
+        json!({"input":{"name":"IPC 图片","aspectRatio":"1:1"}}),
+    );
+    let images = run(
+        "gateway_generate_image",
+        json!({"projectId":project["id"],"input":{"prompt":"rain"}}),
+    );
     server.join().unwrap();
     assert_eq!(images[0]["kind"], "image");
-    assert_eq!(run("assets_list", json!({"projectId":project["id"]}))[0]["id"], images[0]["id"]);
+    assert_eq!(
+        run("assets_list", json!({"projectId":project["id"]}))[0]["id"],
+        images[0]["id"]
+    );
     let canvas = &run("canvases_list", json!({"projectId":project["id"]}))[0]["id"];
-    run("canvas_save", json!({"canvasId":canvas, "graph": {
-        "nodes": [
-            {"id":"writer", "type":"textGen", "position":{"x":0,"y":0}, "data":{"prompt":"rain"}},
-            {"id":"image", "type":"imageGen", "position":{"x":300,"y":0}, "data":{}},
-            {"id":"sink", "type":"image", "position":{"x":600,"y":0}, "data":{}}
-        ],
-        "edges": [{"id":"a","source":"writer","target":"image"}, {"id":"b","source":"image","target":"sink"}]
-    }}));
-    assert_eq!(run("canvas_has_node", json!({ "canvasId":canvas,"nodeId":"image","nodeType":"imageGen" })), true);
-    assert_eq!(run("canvas_has_node", json!({ "canvasId":canvas,"nodeId":"image","nodeType":"textGen" })), false);
-    run("canvas_write_output", json!({"canvasId":canvas,"nodeId":"writer","output":{"result":"ok"}}));
+    run(
+        "canvas_save",
+        json!({"canvasId":canvas, "graph": {
+            "nodes": [
+                {"id":"writer", "type":"textGen", "position":{"x":0,"y":0}, "data":{"prompt":"rain"}},
+                {"id":"image", "type":"imageGen", "position":{"x":300,"y":0}, "data":{}},
+                {"id":"sink", "type":"image", "position":{"x":600,"y":0}, "data":{}}
+            ],
+            "edges": [{"id":"a","source":"writer","target":"image"}, {"id":"b","source":"image","target":"sink"}]
+        }}),
+    );
+    assert_eq!(
+        run(
+            "canvas_has_node",
+            json!({ "canvasId":canvas,"nodeId":"image","nodeType":"imageGen" })
+        ),
+        true
+    );
+    assert_eq!(
+        run(
+            "canvas_has_node",
+            json!({ "canvasId":canvas,"nodeId":"image","nodeType":"textGen" })
+        ),
+        false
+    );
+    run(
+        "canvas_write_output",
+        json!({"canvasId":canvas,"nodeId":"writer","output":{"result":"ok"}}),
+    );
     for node in ["image", "sink"] {
-        run("canvas_write_output", json!({"canvasId":canvas,"nodeId":node,"output":{"assetId":images[0]["id"]}}));
+        run(
+            "canvas_write_output",
+            json!({"canvasId":canvas,"nodeId":node,"output":{"assetId":images[0]["id"]}}),
+        );
     }
-    let inputs = run("canvas_workflow_inputs", json!({"canvasId":canvas, "nodeIds":["image"]}));
+    let inputs = run(
+        "canvas_workflow_inputs",
+        json!({"canvasId":canvas, "nodeIds":["image"]}),
+    );
     let nodes = inputs["nodes"].as_array().unwrap();
     assert_eq!(nodes.len(), 3);
     assert_eq!(inputs["edges"].as_array().unwrap().len(), 2);

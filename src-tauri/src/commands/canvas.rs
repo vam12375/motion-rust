@@ -2,8 +2,8 @@ use tauri::State;
 
 use crate::AppState;
 use crate::canvas::model::{
-    CanvasEdge, CanvasGraph, CanvasMeta, CanvasPatch, CanvasPatchResult, CanvasSearchHit, CanvasSummary,
-    CanvasViewportData, Viewport, ViewportQuery,
+    CanvasEdge, CanvasGraph, CanvasMeta, CanvasPatch, CanvasPatchResult, CanvasSearchHit,
+    CanvasSummary, CanvasViewportData, Viewport, ViewportQuery,
 };
 use crate::canvas::service;
 use crate::error::AppResult;
@@ -184,7 +184,10 @@ pub async fn canvas_workflow_inputs(
     canvas_id: String,
     node_ids: Vec<String>,
 ) -> AppResult<CanvasGraph> {
-    state.db.call(move |conn| crate::canvas::workflow::inputs(conn, &canvas_id, &node_ids)).await
+    state
+        .db
+        .call(move |conn| crate::canvas::workflow::inputs(conn, &canvas_id, &node_ids))
+        .await
 }
 
 #[tauri::command]
@@ -194,7 +197,10 @@ pub async fn canvas_write_output(
     node_id: String,
     output: serde_json::Value,
 ) -> AppResult<()> {
-    state.db.call(move |conn| crate::canvas::workflow::write_output(conn, &canvas_id, &node_id, output)).await
+    state
+        .db
+        .call(move |conn| crate::canvas::workflow::write_output(conn, &canvas_id, &node_id, output))
+        .await
 }
 
 #[tauri::command]

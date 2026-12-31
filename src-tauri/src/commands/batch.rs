@@ -53,16 +53,16 @@ pub async fn batch_create_from_shots(
 
 #[tauri::command]
 pub async fn batch_cancel(state: State<'_, AppState>, id: String) -> AppResult<BatchDetail> {
-    let detail = state.db.call(move |conn| service::cancel(conn, &id)).await?;
+    let detail = state
+        .db
+        .call(move |conn| service::cancel(conn, &id))
+        .await?;
     state.queue.notify_project(&detail.batch.project_id);
     Ok(detail)
 }
 
 #[tauri::command]
-pub async fn batch_retry_failed(
-    state: State<'_, AppState>,
-    id: String,
-) -> AppResult<BatchDetail> {
+pub async fn batch_retry_failed(state: State<'_, AppState>, id: String) -> AppResult<BatchDetail> {
     let detail = state
         .db
         .call(move |conn| service::retry_failed(conn, &id))

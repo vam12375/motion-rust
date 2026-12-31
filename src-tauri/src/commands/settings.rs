@@ -47,11 +47,7 @@ pub async fn settings_get(state: State<'_, AppState>) -> AppResult<HashMap<Strin
 }
 
 #[tauri::command]
-pub async fn setting_set(
-    state: State<'_, AppState>,
-    key: String,
-    value: String,
-) -> AppResult<()> {
+pub async fn setting_set(state: State<'_, AppState>, key: String, value: String) -> AppResult<()> {
     state.db.call(move |conn| set(conn, &key, &value)).await
 }
 
@@ -69,7 +65,10 @@ mod tests {
             set(conn, "defaultAspectRatio", "9:16")?;
 
             let settings = get_all(conn)?;
-            assert_eq!(settings.get("defaultAspectRatio").map(String::as_str), Some("9:16"));
+            assert_eq!(
+                settings.get("defaultAspectRatio").map(String::as_str),
+                Some("9:16")
+            );
             assert!(set(conn, " ", "x").is_err());
             Ok(())
         })

@@ -9,10 +9,7 @@ use crate::media::ffmpeg;
 use crate::util::{project_root, resolve_relative};
 
 #[tauri::command]
-pub async fn assets_list(
-    state: State<'_, AppState>,
-    project_id: String,
-) -> AppResult<Vec<Asset>> {
+pub async fn assets_list(state: State<'_, AppState>, project_id: String) -> AppResult<Vec<Asset>> {
     state
         .db
         .call(move |conn| service::list(conn, &project_id))
@@ -27,10 +24,7 @@ pub async fn assets_import(
 ) -> AppResult<Vec<Asset>> {
     // 文件拷贝、哈希、ffprobe 与缩略图在数据库锁之外执行。
     let pid = project_id.clone();
-    let root = state
-        .db
-        .call(move |conn| project_root(conn, &pid))
-        .await?;
+    let root = state.db.call(move |conn| project_root(conn, &pid)).await?;
     let pid_for_io = project_id.clone();
     let root_for_io = root.clone();
     let rows = tauri::async_runtime::spawn_blocking(move || {
@@ -47,10 +41,7 @@ pub async fn assets_import(
 }
 
 #[tauri::command]
-pub async fn asset_thumbnail(
-    state: State<'_, AppState>,
-    id: String,
-) -> AppResult<Option<String>> {
+pub async fn asset_thumbnail(state: State<'_, AppState>, id: String) -> AppResult<Option<String>> {
     state
         .db
         .call(move |conn| service::thumbnail_data_url(conn, &id))

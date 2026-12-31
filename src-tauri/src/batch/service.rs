@@ -51,14 +51,20 @@ fn resolve_provider_and_model(
         .unwrap_or_default();
     if model_id.is_empty() {
         return Err(AppError::Validation(format!(
-            "服务商「{}」尚未配置视频模型，请先到设置页配置", info.display_name
+            "服务商「{}」尚未配置视频模型，请先到设置页配置",
+            info.display_name
         )));
     }
     let capability = info
         .models
         .into_iter()
         .find(|item| item.id == model_id)
-        .ok_or_else(|| AppError::Validation(format!("服务商「{}」不支持模型 {model_id}", info.display_name)))?;
+        .ok_or_else(|| {
+            AppError::Validation(format!(
+                "服务商「{}」不支持模型 {model_id}",
+                info.display_name
+            ))
+        })?;
     Ok((provider_id, model_id, capability))
 }
 
@@ -151,7 +157,11 @@ pub fn detail(conn: &Connection, batch_id: &str) -> AppResult<BatchDetail> {
     })
 }
 
-pub fn create(conn: &mut Connection, project_id: &str, input: BatchCreateInput) -> AppResult<BatchDetail> {
+pub fn create(
+    conn: &mut Connection,
+    project_id: &str,
+    input: BatchCreateInput,
+) -> AppResult<BatchDetail> {
     let root = project_root(conn, project_id)?;
     let name = input.name.trim().to_string();
     if name.is_empty() {
@@ -215,7 +225,9 @@ pub fn create(conn: &mut Connection, project_id: &str, input: BatchCreateInput) 
         let canvas_node_id = line.canvas_node_id.clone().filter(|s| !s.is_empty());
         if let Some(id) = line.reference_asset_id.as_deref() {
             if !capability.supports_image_to_video {
-                return Err(AppError::Validation(format!("模型 {model} 当前接口不支持首帧图片，请切换到 Seedance 兼容接口")));
+                return Err(AppError::Validation(format!(
+                    "模型 {model} 当前接口不支持首帧图片，请切换到 Seedance 兼容接口"
+                )));
             }
             crate::providers::reference::resolve(conn, project_id, &root, id)?;
         }
@@ -389,10 +401,17 @@ pub fn create_from_shots(
                 shot.aspect_ratio
             )));
         }
-        if input.model.as_deref().is_none_or(|model| model.trim().is_empty())
-            && !shot.model.trim().is_empty() && shot.model != chosen_model
+        if input
+            .model
+            .as_deref()
+            .is_none_or(|model| model.trim().is_empty())
+            && !shot.model.trim().is_empty()
+            && shot.model != chosen_model
         {
-            return Err(AppError::Validation(format!("镜头「{}」的模型 {} 与所选供应商不匹配，请重新选择视频模型", shot.title, shot.model)));
+            return Err(AppError::Validation(format!(
+                "镜头「{}」的模型 {} 与所选供应商不匹配，请重新选择视频模型",
+                shot.title, shot.model
+            )));
         }
         prompts_for_cost.push((
             prompt.clone(),
@@ -566,7 +585,10 @@ mod tests {
 
         let mut bad_limit = input();
         bad_limit.cost_limit = Some(-1.0);
-        assert!(db.with_conn(|conn| create(conn, &project_id, bad_limit)).is_err());
+        assert!(
+            db.with_conn(|conn| create(conn, &project_id, bad_limit))
+                .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -627,9 +649,7 @@ mod tests {
         .unwrap();
 
         // 取消批次后任务均进入 canceled
-        let canceled = db
-            .with_conn(|conn| cancel(conn, &detail.batch.id))
-            .unwrap();
+        let canceled = db.with_conn(|conn| cancel(conn, &detail.batch.id)).unwrap();
         assert_eq!(canceled.counts.canceled, 2);
         assert_eq!(canceled.batch.status, "done");
 
@@ -643,7 +663,11 @@ mod tests {
         let summaries = db.with_conn(|conn| list(conn, &project_id)).unwrap();
         assert_eq!(summaries.len(), 1);
         db.with_conn(|conn| delete(conn, &detail.batch.id)).unwrap();
-        assert!(db.with_conn(|conn| list(conn, &project_id)).unwrap().is_empty());
+        assert!(
+            db.with_conn(|conn| list(conn, &project_id))
+                .unwrap()
+                .is_empty()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -185,7 +185,10 @@ pub fn selection_edges(
          LIMIT ?4"
     ))?;
     let ids = serde_json::to_string(node_ids).map_err(|err| AppError::Internal(err.to_string()))?;
-    let rows = stmt.query_map(params![canvas.project_id, canvas.id, ids, limit as i64], read_edge)?;
+    let rows = stmt.query_map(
+        params![canvas.project_id, canvas.id, ids, limit as i64],
+        read_edge,
+    )?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
@@ -226,11 +229,7 @@ fn sync_node_rtree(conn: &Connection, rowid: i64, node: &CanvasNode) -> AppResul
 }
 
 /// 插入或更新单个节点，并同步空间索引。
-pub fn upsert_node(
-    conn: &Connection,
-    canvas: &CanvasSummary,
-    node: &CanvasNode,
-) -> AppResult<()> {
+pub fn upsert_node(conn: &Connection, canvas: &CanvasSummary, node: &CanvasNode) -> AppResult<()> {
     let now = now_iso();
     let data = serde_json::to_string(&node.data).unwrap_or_else(|_| "{}".into());
     let rowid: Option<i64> = conn
@@ -295,11 +294,7 @@ pub fn delete_node(conn: &Connection, canvas_id: &str, node_id: &str) -> AppResu
     Ok(true)
 }
 
-pub fn upsert_edge(
-    conn: &Connection,
-    canvas: &CanvasSummary,
-    edge: &CanvasEdge,
-) -> AppResult<()> {
+pub fn upsert_edge(conn: &Connection, canvas: &CanvasSummary, edge: &CanvasEdge) -> AppResult<()> {
     let now = now_iso();
     let changed = conn.execute(
         "INSERT INTO canvas_edges (id, project_id, canvas_id, source_node_id, source_handle, target_node_id, target_handle, edge_type, created_at)
@@ -427,16 +422,16 @@ pub fn edge_count(conn: &Connection, canvas_id: &str) -> AppResult<i64> {
 }
 
 pub fn bounds(conn: &Connection, canvas_id: &str) -> AppResult<Option<Rect>> {
-    let (min_x, min_y, max_x, max_y): (Option<f64>, Option<f64>, Option<f64>, Option<f64>) =
-        conn.query_row(
-            "SELECT MIN(position_x),
+    let (min_x, min_y, max_x, max_y): (Option<f64>, Option<f64>, Option<f64>, Option<f64>) = conn
+        .query_row(
+        "SELECT MIN(position_x),
                     MIN(position_y),
                     MAX(position_x + COALESCE(width, ?2)),
                     MAX(position_y + COALESCE(height, ?3))
              FROM canvas_nodes WHERE canvas_id = ?1",
-            params![canvas_id, DEFAULT_NODE_WIDTH, DEFAULT_NODE_HEIGHT],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
+        params![canvas_id, DEFAULT_NODE_WIDTH, DEFAULT_NODE_HEIGHT],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
     Ok(match (min_x, min_y, max_x, max_y) {
         (Some(min_x), Some(min_y), Some(max_x), Some(max_y)) => Some(Rect {
             min_x,
@@ -566,10 +561,7 @@ pub fn query_viewport(
     let include_overview = query.include_overview.unwrap_or(false);
 
     let (total_nodes, total_edges) = if include_counts {
-        (
-            node_count(conn, canvas_id)?,
-            edge_count(conn, canvas_id)?,
-        )
+        (node_count(conn, canvas_id)?, edge_count(conn, canvas_id)?)
     } else {
         (0, 0)
     };

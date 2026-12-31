@@ -82,9 +82,7 @@ pub fn counts_for_batch(conn: &Connection, batch_id: &str) -> AppResult<BatchCou
         let (status, count) = row?;
         match status.as_str() {
             "queued" => counts.queued += count,
-            "submitting" | "running" | "downloading" | "cancel_requested" => {
-                counts.active += count
-            }
+            "submitting" | "running" | "downloading" | "cancel_requested" => counts.active += count,
             "succeeded" => counts.succeeded += count,
             "failed" | "unknown" => counts.failed += count,
             "canceled" => counts.canceled += count,

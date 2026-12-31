@@ -67,7 +67,14 @@ pub fn ffprobe_available() -> bool {
 
 fn command_error(tool: &str, output: &std::process::Output) -> AppError {
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let tail: String = stderr.chars().rev().take(600).collect::<String>().chars().rev().collect();
+    let tail: String = stderr
+        .chars()
+        .rev()
+        .take(600)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
     AppError::Validation(format!("{tool} 执行失败：{}", tail.trim()))
 }
 
@@ -147,7 +154,9 @@ pub fn waveform(path: &Path) -> AppResult<Vec<f32>> {
     let mut child = media_command("ffmpeg")
         .args(["-nostdin", "-v", "error", "-i"])
         .arg(path)
-        .args(["-map", "0:a:0", "-ac", "2", "-ar", "8000", "-f", "s16le", "-"])
+        .args([
+            "-map", "0:a:0", "-ac", "2", "-ar", "8000", "-f", "s16le", "-",
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -180,7 +189,9 @@ fn read_peaks(mut source: impl Read) -> std::io::Result<Vec<f32>> {
             break;
         }
         let peak = block[..filled]
-            .as_chunks::<2>().0.iter()
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|b| i16::from_le_bytes(*b).unsigned_abs())
             .max()
             .unwrap_or_default();
@@ -227,7 +238,9 @@ pub fn generate_sample_clip(
         .args(["-f", "lavfi", "-i"])
         .arg("anullsrc=channel_layout=stereo:sample_rate=44100")
         .args(["-shortest"])
-        .args(["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"])
+        .args([
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+        ])
         .args(["-c:a", "aac", "-b:a", "96k"])
         .arg(output)
         .output()
@@ -264,7 +277,9 @@ pub fn make_thumbnail(source: &Path, output: &Path, width: u32) -> AppResult<()>
 
         match output_result {
             // 对静态图片在 0.2 秒处取帧可能成功退出却未写文件，此时用首帧重试。
-            Ok(result) if result.status.success() && output.metadata().is_ok_and(|m| m.len() > 0) => {
+            Ok(result)
+                if result.status.success() && output.metadata().is_ok_and(|m| m.len() > 0) =>
+            {
                 return Ok(());
             }
             Ok(result) => last_error = Some(command_error("ffmpeg", &result)),

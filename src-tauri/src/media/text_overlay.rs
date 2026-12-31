@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
-use ab_glyph::{point, Font, FontArc, PxScale, ScaleFont};
+use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 
 use crate::error::{AppError, AppResult};
 
@@ -58,11 +58,7 @@ fn load_font() -> AppResult<FontArc> {
 
 fn wrap_lines(text: &str, max_width: f32, scaled: &ab_glyph::PxScaleFont<&FontArc>) -> Vec<String> {
     let mut lines = Vec::new();
-    for paragraph in text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-    {
+    for paragraph in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         let mut current = String::new();
         let mut current_width = 0.0_f32;
         for ch in paragraph.chars() {
@@ -85,12 +81,7 @@ fn wrap_lines(text: &str, max_width: f32, scaled: &ab_glyph::PxScaleFont<&FontAr
 }
 
 /// 生成一张全画幅透明 PNG，文字居中靠下排列（白字 + 黑色投影）。
-pub fn render_text_frame_png(
-    width: u32,
-    height: u32,
-    text: &str,
-    output: &Path,
-) -> AppResult<()> {
+pub fn render_text_frame_png(width: u32, height: u32, text: &str, output: &Path) -> AppResult<()> {
     if width == 0 || height == 0 {
         return Err(AppError::Validation("字幕画幅无效".into()));
     }
@@ -107,8 +98,7 @@ pub fn render_text_frame_png(
     }
     let total_text_height = line_height * lines.len() as f32;
     let bottom_margin = height as f32 * 0.07;
-    let first_baseline =
-        height as f32 - bottom_margin - total_text_height + line_height * 0.8;
+    let first_baseline = height as f32 - bottom_margin - total_text_height + line_height * 0.8;
 
     let mut buffer = vec![0u8; (width as usize) * (height as usize) * 4];
 
@@ -145,8 +135,7 @@ pub fn render_text_frame_png(
                         for channel in 0..3 {
                             let src = color[channel] as f32 / 255.0;
                             let dst_channel = dst[channel] as f32 / 255.0;
-                            let out =
-                                (src * src_a + dst_channel * dst_a * (1.0 - src_a)) / out_a;
+                            let out = (src * src_a + dst_channel * dst_a * (1.0 - src_a)) / out_a;
                             dst[channel] = (out * 255.0).round() as u8;
                         }
                         dst[3] = (out_a * 255.0).round() as u8;

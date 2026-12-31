@@ -10,11 +10,11 @@ use crate::assets::service as assets_service;
 use crate::error::{AppError, AppResult};
 use crate::media::{ffmpeg, text_overlay};
 use crate::timeline::model::{
-    ExportOptions, ExportRecord, TimelineClip, TimelineLoad, TimelineSaveInput, TimelineSettings,
-    Keyframe, VideoTransform,
+    ExportOptions, ExportRecord, Keyframe, TimelineClip, TimelineLoad, TimelineSaveInput,
+    TimelineSettings, VideoTransform,
 };
-use crate::timeline::repository;
 use crate::timeline::render::{render_parts, volume_filter};
+use crate::timeline::repository;
 use crate::util::{new_id, project_root, resolve_relative, sanitize_filename};
 
 const TRACKS: &[&str] = &["video", "audio", "text"];
@@ -37,7 +37,10 @@ fn validate_clip(conn: &Connection, project_id: &str, clip: &TimelineClip) -> Ap
         return Err(AppError::Validation("片段 id 不能为空".into()));
     }
     if !TRACKS.contains(&clip.track.as_str()) {
-        return Err(AppError::Validation(format!("不支持的轨道：{}", clip.track)));
+        return Err(AppError::Validation(format!(
+            "不支持的轨道：{}",
+            clip.track
+        )));
     }
     if !clip.start_time.is_finite() || clip.start_time < 0.0 {
         return Err(AppError::Validation("片段起始时间无效".into()));
@@ -51,7 +54,10 @@ fn validate_clip(conn: &Connection, project_id: &str, clip: &TimelineClip) -> Ap
     let valid = TRANSITIONS.contains(&clip.transition.as_str())
         || (clip.track == "video" && VIDEO_TRANSITIONS.contains(&clip.transition.as_str()));
     if !valid {
-        return Err(AppError::Validation(format!("不支持的转场：{}", clip.transition)));
+        return Err(AppError::Validation(format!(
+            "不支持的转场：{}",
+            clip.transition
+        )));
     }
     if !clip.transition_duration.is_finite()
         || !(0.0..=clip.duration).contains(&clip.transition_duration)
@@ -94,7 +100,8 @@ fn validate_keyframes(clip: &TimelineClip) -> AppResult<()> {
         return Err(AppError::Validation("视频轨道编号无效".into()));
     }
     if (clip.track == "text" && !clip.volume_keyframes.is_empty())
-        || (clip.track != "video" && (!clip.opacity_keyframes.is_empty() || *transform != VideoTransform::default()))
+        || (clip.track != "video"
+            && (!clip.opacity_keyframes.is_empty() || *transform != VideoTransform::default()))
     {
         return Err(AppError::Validation("该轨道不支持此关键帧属性".into()));
     }
@@ -136,7 +143,11 @@ pub fn load(conn: &Connection, project_id: &str) -> AppResult<TimelineLoad> {
     Ok(TimelineLoad { settings, clips })
 }
 
-pub fn save(conn: &mut Connection, project_id: &str, input: TimelineSaveInput) -> AppResult<TimelineLoad> {
+pub fn save(
+    conn: &mut Connection,
+    project_id: &str,
+    input: TimelineSaveInput,
+) -> AppResult<TimelineLoad> {
     let tx = conn.transaction()?;
     let saved = save_in_transaction(&tx, project_id, input)?;
     tx.commit()?;
@@ -276,8 +287,16 @@ pub fn prepare_export(
                     start_time: clip.start_time,
                     trim_start: clip.trim_start,
                     duration: clip.duration,
-                    fade_in: if clip.transition == "fade" { clip.transition_duration } else { 0.0 },
-                    fade_out: if clip.transition == "fadeOut" { clip.transition_duration } else { 0.0 },
+                    fade_in: if clip.transition == "fade" {
+                        clip.transition_duration
+                    } else {
+                        0.0
+                    },
+                    fade_out: if clip.transition == "fadeOut" {
+                        clip.transition_duration
+                    } else {
+                        0.0
+                    },
                     volume_keyframes: clip.volume_keyframes.clone(),
                 });
             }
@@ -407,7 +426,14 @@ fn concat_files(
         "-i".into(),
         list_path.to_string_lossy().into_owned(),
     ];
-    args.extend(["-c:v".into(), "copy".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "128k".into()]);
+    args.extend([
+        "-c:v".into(),
+        "copy".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        "128k".into(),
+    ]);
     args.push(output.to_string_lossy().into_owned());
     ffmpeg::run_ffmpeg(&args)
 }
@@ -423,7 +449,12 @@ pub fn run_export_plan(
     let result = (|| -> AppResult<()> {
         let parts = render_parts(plan, |done, total| {
             let progress = 0.1 + 0.65 * (done as f64 / total as f64);
-            emit_progress(emit, plan, progress, &format!("合成视频轨道 {done}/{total}"));
+            emit_progress(
+                emit,
+                plan,
+                progress,
+                &format!("合成视频轨道 {done}/{total}"),
+            );
         })?;
         if parts.is_empty() {
             return Err(AppError::Validation("时间线没有可导出的视频片段".into()));
@@ -438,10 +469,8 @@ pub fn run_export_plan(
         // 2. 音频轨：按 start_time 延迟并混合进视频原声。
         if !plan.audio_clips.is_empty() {
             emit_progress(emit, plan, 0.84, "混合音频轨");
-            let mut args: Vec<String> = vec![
-                "-i".into(),
-                concatenated.to_string_lossy().into_owned(),
-            ];
+            let mut args: Vec<String> =
+                vec!["-i".into(), concatenated.to_string_lossy().into_owned()];
             for clip in &plan.audio_clips {
                 args.extend([
                     "-ss".into(),
@@ -463,7 +492,11 @@ pub fn run_export_plan(
                 let fade = if clip.fade_in > 0.0 {
                     format!(",afade=t=in:st=0:d={:.3}", clip.fade_in)
                 } else if clip.fade_out > 0.0 {
-                    format!(",afade=t=out:st={:.3}:d={:.3}", clip.duration - clip.fade_out, clip.fade_out)
+                    format!(
+                        ",afade=t=out:st={:.3}:d={:.3}",
+                        clip.duration - clip.fade_out,
+                        clip.fade_out
+                    )
                 } else {
                     String::new()
                 };
@@ -503,10 +536,8 @@ pub fn run_export_plan(
         // 3. 字幕/文字轨：栅格化为透明 PNG，再按时间范围 overlay 烧录。
         if !plan.text_clips.is_empty() {
             emit_progress(emit, plan, 0.9, "烧录字幕");
-            let mut args: Vec<String> = vec![
-                "-i".into(),
-                final_source.to_string_lossy().into_owned(),
-            ];
+            let mut args: Vec<String> =
+                vec!["-i".into(), final_source.to_string_lossy().into_owned()];
             let mut filters: Vec<String> = Vec::new();
             let mut current_label = "0:v".to_string();
             for (index, clip) in plan.text_clips.iter().enumerate() {
@@ -564,9 +595,8 @@ pub fn run_export_plan(
         if plan.output_path.exists() {
             let _ = fs::remove_file(&plan.output_path);
         }
-        fs::rename(&final_source, &plan.output_path).or_else(|_| {
-            fs::copy(&final_source, &plan.output_path).map(|_| ())
-        })?;
+        fs::rename(&final_source, &plan.output_path)
+            .or_else(|_| fs::copy(&final_source, &plan.output_path).map(|_| ()))?;
 
         emit_progress(emit, plan, 1.0, "导出完成");
         Ok(())
@@ -588,17 +618,15 @@ pub fn finish_export(
             let _ = assets_service::register_export(conn, &plan.project_id, &plan.relative_path);
             let root = project_root(conn, &plan.project_id)?;
             let mut record = repository::get_export(conn, &plan.export_id)?;
-            record.absolute_path = root.join(&record.relative_path).to_string_lossy().into_owned();
+            record.absolute_path = root
+                .join(&record.relative_path)
+                .to_string_lossy()
+                .into_owned();
             Ok(record)
         }
         Err(err) => {
             let message = err.to_string();
-            let _ = repository::finish_export_row(
-                conn,
-                &plan.export_id,
-                "failed",
-                Some(&message),
-            );
+            let _ = repository::finish_export_row(conn, &plan.export_id, "failed", Some(&message));
             Err(err)
         }
     }
@@ -650,7 +678,8 @@ mod tests {
         let rel_clone = rel.clone();
         db.with_conn(move |conn| {
             // 直接调用资产注册（生成型素材，顺便测试注册流程）
-            let asset = assets_service::register_generated(conn, project_id, "test-job", &rel_clone)?;
+            let asset =
+                assets_service::register_generated(conn, project_id, "test-job", &rel_clone)?;
             Ok(asset.id)
         })
         .unwrap()
@@ -663,12 +692,27 @@ mod tests {
         }))
         .unwrap();
         assert!(clip.volume_keyframes.is_empty());
-        for (time, value) in [(0.5, 0.3), (0.4, 0.3), (1.1, 0.3), (0.8, 1.1), (0.7, f64::NAN)] {
-            clip.volume_keyframes = vec![Keyframe { time: 0.5, value: 1.0 }, Keyframe { time, value }];
+        for (time, value) in [
+            (0.5, 0.3),
+            (0.4, 0.3),
+            (1.1, 0.3),
+            (0.8, 1.1),
+            (0.7, f64::NAN),
+        ] {
+            clip.volume_keyframes = vec![
+                Keyframe {
+                    time: 0.5,
+                    value: 1.0,
+                },
+                Keyframe { time, value },
+            ];
             assert!(validate_keyframes(&clip).is_err());
         }
         clip.volume_keyframes = (0..=64)
-            .map(|i| Keyframe { time: f64::from(i) / 64.0, value: 0.4 })
+            .map(|i| Keyframe {
+                time: f64::from(i) / 64.0,
+                value: 0.4,
+            })
             .collect();
         assert!(validate_keyframes(&clip).is_err());
         clip.volume_keyframes.pop();
@@ -682,7 +726,8 @@ mod tests {
         let mut clip: TimelineClip = serde_json::from_value(json!({
             "id": "layer", "projectId": "test", "duration": 1.0, "videoLayer": 3,
             "xKeyframes": [{"time":0, "value":-1.0}], "scaleKeyframes": [{"time":1, "value":2.0}]
-        })).unwrap();
+        }))
+        .unwrap();
         validate_keyframes(&clip).unwrap();
         clip.transform.video_layer = 4;
         assert!(validate_keyframes(&clip).is_err());
@@ -707,13 +752,25 @@ mod tests {
         let bg = "assets/imported/red.mp4";
         let fg = "assets/imported/white.png";
         ffmpeg::run_ffmpeg(&[
-            "-f".into(), "lavfi".into(), "-i".into(), "color=c=red:s=320x180:r=24:d=2".into(),
-            "-c:v".into(), "libx264".into(), root.join(bg).to_string_lossy().into_owned(),
-        ]).unwrap();
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            "color=c=red:s=320x180:r=24:d=2".into(),
+            "-c:v".into(),
+            "libx264".into(),
+            root.join(bg).to_string_lossy().into_owned(),
+        ])
+        .unwrap();
         ffmpeg::run_ffmpeg(&[
-            "-f".into(), "lavfi".into(), "-i".into(), "color=c=white:s=320x180".into(),
-            "-frames:v".into(), "1".into(), root.join(fg).to_string_lossy().into_owned(),
-        ]).unwrap();
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            "color=c=white:s=320x180".into(),
+            "-frames:v".into(),
+            "1".into(),
+            root.join(fg).to_string_lossy().into_owned(),
+        ])
+        .unwrap();
         let plan = db.with_conn(|conn| {
             let bg = assets_service::register_generated(conn, &project_id, "base", bg)?;
             let fg = assets_service::register_generated(conn, &project_id, "overlay", fg)?;
@@ -742,18 +799,24 @@ mod tests {
         }).unwrap();
         run_export_plan(&plan, &|_, _| {}).unwrap();
         let output = std::process::Command::new("ffmpeg")
-            .args(["-v", "error", "-i"]).arg(&plan.output_path)
+            .args(["-v", "error", "-i"])
+            .arg(&plan.output_path)
             .args(["-an", "-vf", "format=gray", "-f", "rawvideo", "-"])
-            .output().unwrap();
+            .output()
+            .unwrap();
         assert!(output.status.success());
-        let frames = output.stdout.as_chunks::<{320 * 180}>().0;
+        let frames = output.stdout.as_chunks::<{ 320 * 180 }>().0;
         assert_eq!(frames.len(), 60);
         let pixel = |frame: usize, x: usize, y: usize| frames[frame][320 * y + x];
-        assert!((65..90).contains(&pixel(6,160,90)));
-        assert!((145..190).contains(&pixel(18,120,72)), "渐变中间值为 {}", pixel(18,120,72));
-        assert!(pixel(24,160,42) > 245 && pixel(24,160,135) < 90);
-        assert!(pixel(36,290,72) > 245 && pixel(36,100,72) < 90);
-        assert!(pixel(54,240,72) > 245 && pixel(54,80,72) < 90);
+        assert!((65..90).contains(&pixel(6, 160, 90)));
+        assert!(
+            (145..190).contains(&pixel(18, 120, 72)),
+            "渐变中间值为 {}",
+            pixel(18, 120, 72)
+        );
+        assert!(pixel(24, 160, 42) > 245 && pixel(24, 160, 135) < 90);
+        assert!(pixel(36, 290, 72) > 245 && pixel(36, 100, 72) < 90);
+        assert!(pixel(54, 240, 72) > 245 && pixel(54, 80, 72) < 90);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -766,14 +829,21 @@ mod tests {
         let rel = "assets/imported/light.mp4";
         fs::create_dir_all(root.join("assets/imported")).unwrap();
         ffmpeg::run_ffmpeg(&[
-            "-f".into(), "lavfi".into(), "-i".into(), "color=c=white:s=320x180:r=24:d=2".into(),
-            "-c:v".into(), "libx264".into(), root.join(rel).to_string_lossy().into_owned(),
-        ]).unwrap();
-        let plan = db.with_conn(|conn| {
-            let asset = assets_service::register_generated(conn, &project_id, "test-job", rel)?;
-            // 第二段从 0.5 秒开始，实际可见部分只剩下 1 至 2.5 秒。
-            let frames = json!([{ "time": 0.5, "value": 1.0 }, { "time": 1.5, "value": 0.0 }]);
-            let input = serde_json::from_value(json!({
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            "color=c=white:s=320x180:r=24:d=2".into(),
+            "-c:v".into(),
+            "libx264".into(),
+            root.join(rel).to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let plan = db
+            .with_conn(|conn| {
+                let asset = assets_service::register_generated(conn, &project_id, "test-job", rel)?;
+                // 第二段从 0.5 秒开始，实际可见部分只剩下 1 至 2.5 秒。
+                let frames = json!([{ "time": 0.5, "value": 1.0 }, { "time": 1.5, "value": 0.0 }]);
+                let input = serde_json::from_value(json!({
                 "settings": {"width": 320, "height": 180},
                 "clips": [
                     { "id": "a", "projectId": project_id, "assetId": asset.id, "duration": 1.0 },
@@ -781,15 +851,25 @@ mod tests {
                       "startTime": 0.5, "opacityKeyframes": frames }
                 ]
             })).unwrap();
-            let saved = save(conn, &project_id, input)?;
-            assert_eq!(serde_json::to_value(&saved.clips[1].opacity_keyframes).unwrap(), frames);
-            prepare_export(conn, &project_id, serde_json::from_value(json!({})).unwrap())
-        }).unwrap();
+                let saved = save(conn, &project_id, input)?;
+                assert_eq!(
+                    serde_json::to_value(&saved.clips[1].opacity_keyframes).unwrap(),
+                    frames
+                );
+                prepare_export(
+                    conn,
+                    &project_id,
+                    serde_json::from_value(json!({})).unwrap(),
+                )
+            })
+            .unwrap();
         run_export_plan(&plan, &|_, _| {}).unwrap();
         let output = std::process::Command::new("ffmpeg")
-            .args(["-v", "error", "-i"]).arg(&plan.output_path)
+            .args(["-v", "error", "-i"])
+            .arg(&plan.output_path)
             .args(["-an", "-vf", "scale=8:8,format=gray", "-f", "rawvideo", "-"])
-            .output().unwrap();
+            .output()
+            .unwrap();
         assert!(output.status.success());
         let frames = output.stdout.as_chunks::<64>().0;
         assert!((59..=62).contains(&frames.len()));
@@ -809,19 +889,32 @@ mod tests {
         fs::create_dir_all(root.join("assets/imported")).unwrap();
         // 恒定振幅的白噪声用于验证导出后的音量包络。
         let mut args: Vec<String> = [
-            "-f", "lavfi", "-i", "color=c=blue:s=320x180:r=24:d=2",
-            "-f", "lavfi", "-i", "anoisesrc=d=2:a=0.25:r=44100:seed=42",
-            "-c:v", "libx264", "-c:a", "aac",
-        ].into_iter().map(String::from).collect();
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=320x180:r=24:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "anoisesrc=d=2:a=0.25:r=44100:seed=42",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
         args.push(root.join(rel).to_string_lossy().into_owned());
         ffmpeg::run_ffmpeg(&args).unwrap();
         let peaks = ffmpeg::waveform(&root.join(rel)).unwrap();
         assert!((199..=204).contains(&peaks.len()));
         assert!(peaks.iter().any(|&peak| peak > 0.05));
-        let plan = db.with_conn(|conn| {
-            let asset = assets_service::register_generated(conn, &project_id, "test-job", rel)?;
-            let frames = json!([{ "time": 0.4, "value": 1.0 }, { "time": 1.6, "value": 0.0 }]);
-            let input = serde_json::from_value(json!({
+        let plan = db
+            .with_conn(|conn| {
+                let asset = assets_service::register_generated(conn, &project_id, "test-job", rel)?;
+                let frames = json!([{ "time": 0.4, "value": 1.0 }, { "time": 1.6, "value": 0.0 }]);
+                let input = serde_json::from_value(json!({
                 "settings": {"width": 320, "height": 180},
                 "clips": [
                     { "id": "original", "projectId": project_id, "track": "video", "duration": 2.0,
@@ -830,30 +923,43 @@ mod tests {
                       "assetId": asset.id, "startTime": 2.0, "volumeKeyframes": frames }
                 ]
             })).unwrap();
-            let saved = save(conn, &project_id, input)?;
-            for clip in saved.clips {
-                assert_eq!(serde_json::to_value(clip.volume_keyframes).unwrap(), frames);
-            }
-            prepare_export(conn, &project_id, serde_json::from_value(json!({})).unwrap())
-        }).unwrap();
+                let saved = save(conn, &project_id, input)?;
+                for clip in saved.clips {
+                    assert_eq!(serde_json::to_value(clip.volume_keyframes).unwrap(), frames);
+                }
+                prepare_export(
+                    conn,
+                    &project_id,
+                    serde_json::from_value(json!({})).unwrap(),
+                )
+            })
+            .unwrap();
         run_export_plan(&plan, &|_, _| {}).unwrap();
         let output = std::process::Command::new("ffmpeg")
-            .args(["-v", "error", "-i"]).arg(&plan.output_path)
+            .args(["-v", "error", "-i"])
+            .arg(&plan.output_path)
             .args(["-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"])
-            .output().unwrap();
+            .output()
+            .unwrap();
         assert!(output.status.success());
         let level = |ms: usize| {
             let start = 16 * ms;
-            output.stdout[start..start + 1600].as_chunks::<2>().0.iter()
+            output.stdout[start..start + 1600]
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|b| f64::from(i16::from_le_bytes(*b)).abs())
-                .sum::<f64>() / 800.0
+                .sum::<f64>()
+                / 800.0
         };
         for offset in [0, 2000] {
             let full = level(offset + 160);
             let middle = level(offset + 960);
             let muted = level(offset + 1800);
-            assert!(full > 100.0 && (0.3..0.7).contains(&(middle / full)) && muted < 0.02 * full,
-                "音量曲线异常：{full} → {middle} → {muted}");
+            assert!(
+                full > 100.0 && (0.3..0.7).contains(&(middle / full)) && muted < 0.02 * full,
+                "音量曲线异常：{full} → {middle} → {muted}"
+            );
         }
         let _ = fs::remove_dir_all(&root);
     }
@@ -916,7 +1022,11 @@ mod tests {
         db.with_conn(|conn| save(conn, &project_id, input)).unwrap();
         let loaded = db.with_conn(|conn| load(conn, &project_id)).unwrap();
         assert_eq!(loaded.clips.len(), 2);
-        let video_clip = loaded.clips.iter().find(|clip| clip.id == "clip-1").unwrap();
+        let video_clip = loaded
+            .clips
+            .iter()
+            .find(|clip| clip.id == "clip-1")
+            .unwrap();
         assert_eq!(video_clip.asset_name.as_deref(), Some("clip-a"));
         assert!(video_clip.asset_absolute_path.is_some());
 
@@ -1044,10 +1154,16 @@ mod tests {
         assert_eq!(record.status, "succeeded");
         assert!(Path::new(&record.absolute_path).is_file());
         let info = ffmpeg::probe_file(Path::new(&record.absolute_path)).unwrap();
-        assert!(info.duration > 3.0, "时长应约 3.5 秒，实际 {}", info.duration);
+        assert!(
+            info.duration > 3.0,
+            "时长应约 3.5 秒，实际 {}",
+            info.duration
+        );
         assert!(info.has_audio);
 
-        let exports = db.with_conn(|conn| list_exports(conn, &project_id)).unwrap();
+        let exports = db
+            .with_conn(|conn| list_exports(conn, &project_id))
+            .unwrap();
         assert_eq!(exports.len(), 1);
         let assets = db
             .with_conn(|conn| assets_service::list(conn, &project_id))
@@ -1068,28 +1184,29 @@ mod tests {
         let asset_b = make_asset(&db, &project_id, &root, "gap-b", 2.0);
         let asset_audio = make_asset(&db, &project_id, &root, "bg-audio", 3.0);
 
-        let clip = |id: &str, asset: Option<&str>, track: &str, start: f64, duration: f64| TimelineClip {
-            id: id.into(),
-            project_id: project_id.clone(),
-            asset_id: asset.map(str::to_string),
-            track: track.into(),
-            start_time: start,
-            duration,
-            trim_start: 0.0,
-            transition: "none".into(),
-            transition_duration: 0.0,
-            volume_keyframes: vec![],
-            opacity_keyframes: vec![],
-            transform: Default::default(),
-            text_content: None,
-            label: id.into(),
-            order_index: 0,
-            asset_name: None,
-            asset_kind: None,
-            asset_relative_path: None,
-            asset_absolute_path: None,
-            asset_duration: None,
-        };
+        let clip =
+            |id: &str, asset: Option<&str>, track: &str, start: f64, duration: f64| TimelineClip {
+                id: id.into(),
+                project_id: project_id.clone(),
+                asset_id: asset.map(str::to_string),
+                track: track.into(),
+                start_time: start,
+                duration,
+                trim_start: 0.0,
+                transition: "none".into(),
+                transition_duration: 0.0,
+                volume_keyframes: vec![],
+                opacity_keyframes: vec![],
+                transform: Default::default(),
+                text_content: None,
+                label: id.into(),
+                order_index: 0,
+                asset_name: None,
+                asset_kind: None,
+                asset_relative_path: None,
+                asset_absolute_path: None,
+                asset_duration: None,
+            };
         let mut text_clip = clip("字幕 1", None, "text", 0.5, 1.5);
         text_clip.text_content = Some("测试字幕 Hello".into());
 

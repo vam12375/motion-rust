@@ -26,10 +26,7 @@ fn storyboard_to_batch_to_queue_to_timeline_export() {
         return;
     }
 
-    let temp = std::env::temp_dir().join(format!(
-        "motion-rust-pipeline-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let temp = std::env::temp_dir().join(format!("motion-rust-pipeline-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&temp).unwrap();
     let db = Db::open_in_memory().unwrap();
 
@@ -124,7 +121,8 @@ fn storyboard_to_batch_to_queue_to_timeline_export() {
             let job = db
                 .with_conn(|conn| motion_rust_lib::queue::repository::get_job(conn, &job_id))
                 .unwrap();
-            if job.status != "running" && job.status != "downloading" && job.status != "submitting" {
+            if job.status != "running" && job.status != "downloading" && job.status != "submitting"
+            {
                 break;
             }
             assert!(
@@ -139,7 +137,11 @@ fn storyboard_to_batch_to_queue_to_timeline_export() {
     let finished = db
         .with_conn(|conn| motion_rust_lib::queue::repository::get_job(conn, &job_id))
         .unwrap();
-    assert_eq!(finished.status, "succeeded", "错误：{:?}", finished.error_message);
+    assert_eq!(
+        finished.status, "succeeded",
+        "错误：{:?}",
+        finished.error_message
+    );
     assert!(finished.output_asset_id.is_some());
 
     let updated_shot = db
@@ -219,7 +221,11 @@ fn storyboard_to_batch_to_queue_to_timeline_export() {
     assert_eq!(record.status, "succeeded");
     assert!(Path::new(&record.absolute_path).is_file());
     let probed = ffmpeg::probe_file(Path::new(&record.absolute_path)).unwrap();
-    assert!(probed.duration > 1.5, "导出时长应约 2 秒，实际 {}", probed.duration);
+    assert!(
+        probed.duration > 1.5,
+        "导出时长应约 2 秒，实际 {}",
+        probed.duration
+    );
     assert!(probed.has_audio);
 
     // 7. 导出文件登记为素材

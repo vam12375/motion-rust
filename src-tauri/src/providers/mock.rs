@@ -22,7 +22,8 @@ impl VideoProvider for MockProvider {
         ProviderInfo {
             id: "mock".into(),
             display_name: "本地演示 (Mock)".into(),
-            description: "离线演示服务商：模拟异步生成流程，并用本机 FFmpeg 生成真实测试视频片段。".into(),
+            description: "离线演示服务商：模拟异步生成流程，并用本机 FFmpeg 生成真实测试视频片段。"
+                .into(),
             models: vec![ModelCapability {
                 id: "mock-video-v1".into(),
                 label: "Mock Video v1（演示）".into(),
@@ -68,7 +69,10 @@ impl VideoProvider for MockProvider {
         }
         let ratio = request.aspect_ratio();
         if !model.aspect_ratios.iter().any(|item| item == &ratio) {
-            return Err(ProviderFailure::new("input", format!("不支持的画幅：{ratio}")));
+            return Err(ProviderFailure::new(
+                "input",
+                format!("不支持的画幅：{ratio}"),
+            ));
         }
         Ok(format!("mock:{}:{}", now_millis(), new_id()))
     }

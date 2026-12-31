@@ -2,7 +2,7 @@ use tauri::State;
 
 use crate::AppState;
 use crate::error::AppResult;
-use crate::providers::{registry, ProviderInfo};
+use crate::providers::{ProviderInfo, registry};
 use crate::queue::model::{Job, JobDetail, QueueStatus};
 
 #[tauri::command]

@@ -99,9 +99,8 @@ pub fn find_scene_by_title(
     project_id: &str,
     title: &str,
 ) -> AppResult<Option<Scene>> {
-    let sql = format!(
-        "SELECT {SCENE_COLUMNS} FROM scenes WHERE project_id = ?1 AND title = ?2 LIMIT 1"
-    );
+    let sql =
+        format!("SELECT {SCENE_COLUMNS} FROM scenes WHERE project_id = ?1 AND title = ?2 LIMIT 1");
     let scene = conn
         .query_row(&sql, params![project_id, title], row_to_scene)
         .optional()?;

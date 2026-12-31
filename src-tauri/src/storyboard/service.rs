@@ -38,7 +38,9 @@ fn validate_shot_input(input: &ShotInput) -> AppResult<()> {
         return Err(AppError::Validation("提示词不能超过 4000 个字符".into()));
     }
     if input.negative_prompt.chars().count() > MAX_PROMPT_CHARS {
-        return Err(AppError::Validation("负向提示词不能超过 4000 个字符".into()));
+        return Err(AppError::Validation(
+            "负向提示词不能超过 4000 个字符".into(),
+        ));
     }
     if !input.duration_seconds.is_finite() || !(1.0..=60.0).contains(&input.duration_seconds) {
         return Err(AppError::Validation("镜头时长需在 1–60 秒之间".into()));
@@ -238,9 +240,7 @@ pub fn import_shots(
             rows
         }
         other => {
-            return Err(AppError::Validation(format!(
-                "不支持的导入格式：{other}"
-            )));
+            return Err(AppError::Validation(format!("不支持的导入格式：{other}")));
         }
     };
 
@@ -262,9 +262,8 @@ pub fn import_shots(
             status: Some("draft".into()),
             order_index: None,
         };
-        validate_shot_input(&input).map_err(|err| {
-            AppError::Validation(format!("第 {} 条记录无效：{err}", index + 1))
-        })?;
+        validate_shot_input(&input)
+            .map_err(|err| AppError::Validation(format!("第 {} 条记录无效：{err}", index + 1)))?;
         created.push(create_shot(conn, project_id, input)?);
     }
     Ok(created)

@@ -58,7 +58,10 @@ fn theme_background(theme: Theme) -> Color {
 
 /// 启动时在首帧渲染前同步原生标题栏与窗口底色，避免浅色界面配深色标题栏的黑边。
 fn sync_startup_window_chrome(app: &tauri::App, settings: &HashMap<String, String>) {
-    let theme = resolve_theme(settings.get("theme").map(String::as_str), Local::now().hour());
+    let theme = resolve_theme(
+        settings.get("theme").map(String::as_str),
+        Local::now().hour(),
+    );
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.set_theme(Some(theme));
         let _ = window.set_background_color(Some(theme_background(theme)));

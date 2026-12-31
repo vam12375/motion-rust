@@ -42,7 +42,10 @@ pub async fn scene_update(
 
 #[tauri::command]
 pub async fn scene_delete(state: State<'_, AppState>, id: String) -> AppResult<()> {
-    state.db.call(move |conn| service::delete_scene(conn, &id)).await
+    state
+        .db
+        .call(move |conn| service::delete_scene(conn, &id))
+        .await
 }
 
 #[tauri::command]
@@ -71,7 +74,10 @@ pub async fn shot_update(
 
 #[tauri::command]
 pub async fn shot_delete(state: State<'_, AppState>, id: String) -> AppResult<()> {
-    state.db.call(move |conn| service::delete_shot(conn, &id)).await
+    state
+        .db
+        .call(move |conn| service::delete_shot(conn, &id))
+        .await
 }
 
 #[tauri::command]

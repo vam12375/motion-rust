@@ -285,7 +285,14 @@ pub fn prepare_generated(
     job_id: &str,
     relative_path: &str,
 ) -> AppResult<AssetRow> {
-    prepare_existing(root, project_id, relative_path, "generated", Some(job_id), None)
+    prepare_existing(
+        root,
+        project_id,
+        relative_path,
+        "generated",
+        Some(job_id),
+        None,
+    )
 }
 
 pub fn insert_prepared_row(conn: &Connection, root: &Path, row: AssetRow) -> AppResult<Asset> {
@@ -319,7 +326,14 @@ pub fn register_generated(
     job_id: &str,
     relative_path: &str,
 ) -> AppResult<Asset> {
-    register_existing(conn, project_id, relative_path, "generated", Some(job_id), None)
+    register_existing(
+        conn,
+        project_id,
+        relative_path,
+        "generated",
+        Some(job_id),
+        None,
+    )
 }
 
 pub fn register_export(
@@ -409,7 +423,10 @@ pub fn delete(conn: &Connection, id: &str) -> AppResult<()> {
             "该素材正在时间线中被 {timeline_refs} 个片段使用，请先从时间线移除后再删除"
         )));
     }
-    let escaped = id.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    let escaped = id
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
     let pattern = format!("%\"assetId\":\"{escaped}\"%");
     let canvas_refs: i64 = conn.query_row(
         "SELECT COUNT(*) FROM canvas_nodes WHERE project_id = ?1 AND data LIKE ?2 ESCAPE '\\'",
@@ -472,7 +489,8 @@ mod tests {
 
         let asset = db
             .with_conn(|conn| {
-                let imported = import_files(conn, &project_id, vec![temp_file.to_string_lossy().into()])?;
+                let imported =
+                    import_files(conn, &project_id, vec![temp_file.to_string_lossy().into()])?;
                 assert_eq!(imported.len(), 1);
                 let asset = imported.into_iter().next().unwrap();
                 assert_eq!(asset.kind, "other");

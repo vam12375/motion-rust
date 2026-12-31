@@ -50,6 +50,8 @@ pub fn validate_aspect_ratio(aspect_ratio: &str) -> AppResult<()> {
     if ASPECT_RATIOS.contains(&aspect_ratio) {
         Ok(())
     } else {
-        Err(AppError::Validation(format!("不支持的画幅：{aspect_ratio}")))
+        Err(AppError::Validation(format!(
+            "不支持的画幅：{aspect_ratio}"
+        )))
     }
 }

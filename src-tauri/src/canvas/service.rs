@@ -90,12 +90,7 @@ fn validate_graph_limits<'a>(
 }
 
 fn validate_graph(graph: &CanvasGraph) -> AppResult<()> {
-    let ids = validate_graph_limits(
-        &graph.nodes,
-        &graph.edges,
-        MAX_GRAPH_NODES,
-        MAX_GRAPH_EDGES,
-    )?;
+    let ids = validate_graph_limits(&graph.nodes, &graph.edges, MAX_GRAPH_NODES, MAX_GRAPH_EDGES)?;
     for edge in &graph.edges {
         if !ids.contains(edge.source.as_str()) || !ids.contains(edge.target.as_str()) {
             return Err(AppError::Validation("连线引用了不存在的节点".into()));
@@ -251,10 +246,16 @@ pub fn selection_edges(
     include_external: bool,
 ) -> AppResult<Vec<CanvasEdge>> {
     let canvas = repository::get_canvas(conn, canvas_id)?;
-    let limit = if include_external { MAX_PATCH_EDGES } else { MAX_GRAPH_EDGES };
+    let limit = if include_external {
+        MAX_PATCH_EDGES
+    } else {
+        MAX_GRAPH_EDGES
+    };
     let edges = repository::selection_edges(conn, &canvas, node_ids, include_external, limit + 1)?;
     if edges.len() > limit {
-        return Err(AppError::Validation("所选节点关联的连线过多，请缩小选区".into()));
+        return Err(AppError::Validation(
+            "所选节点关联的连线过多，请缩小选区".into(),
+        ));
     }
     Ok(edges)
 }
@@ -347,10 +348,10 @@ pub fn apply_patch(
     }
     let mut edges_upserted = 0usize;
     for edge in &patch.upsert_edges {
-        let source_ok = seen_nodes.contains(edge.source.as_str())
-            || node_exists(&tx, canvas_id, &edge.source)?;
-        let target_ok = seen_nodes.contains(edge.target.as_str())
-            || node_exists(&tx, canvas_id, &edge.target)?;
+        let source_ok =
+            seen_nodes.contains(edge.source.as_str()) || node_exists(&tx, canvas_id, &edge.source)?;
+        let target_ok =
+            seen_nodes.contains(edge.target.as_str()) || node_exists(&tx, canvas_id, &edge.target)?;
         if !source_ok || !target_ok {
             return Err(AppError::Validation(format!(
                 "连线 {} 引用了不存在的节点",
@@ -396,12 +397,8 @@ pub(crate) fn bulk_insert_in_transaction(
     graph: &CanvasGraph,
 ) -> AppResult<CanvasPatchResult> {
     let canvas = repository::get_canvas(tx, canvas_id)?;
-    let batch_ids = validate_graph_limits(
-        &graph.nodes,
-        &graph.edges,
-        MAX_BULK_NODES,
-        MAX_BULK_EDGES,
-    )?;
+    let batch_ids =
+        validate_graph_limits(&graph.nodes, &graph.edges, MAX_BULK_NODES, MAX_BULK_EDGES)?;
     if let Some(viewport) = &graph.viewport
         && (!viewport.zoom.is_finite() || viewport.zoom <= 0.0)
     {
@@ -539,11 +536,23 @@ mod tests {
         use crate::canvas::workflow::{inputs, write_output};
         let (db, canvas_id, root) = setup();
         let graph = CanvasGraph {
-            nodes: vec![node("a", "textGen"), node("b", "imageGen"), node("c", "videoGen"), node("d", "videoGen")],
-            edges: [("a", "b"), ("b", "c"), ("a", "d"), ("b", "a")].into_iter().map(|(source, target)| CanvasEdge {
-                id: format!("{source}-{target}"), source: source.into(), target: target.into(),
-                source_handle: None, target_handle: None, edge_type: "reference".into(),
-            }).collect(),
+            nodes: vec![
+                node("a", "textGen"),
+                node("b", "imageGen"),
+                node("c", "videoGen"),
+                node("d", "videoGen"),
+            ],
+            edges: [("a", "b"), ("b", "c"), ("a", "d"), ("b", "a")]
+                .into_iter()
+                .map(|(source, target)| CanvasEdge {
+                    id: format!("{source}-{target}"),
+                    source: source.into(),
+                    target: target.into(),
+                    source_handle: None,
+                    target_handle: None,
+                    edge_type: "reference".into(),
+                })
+                .collect(),
             viewport: None,
         };
         db.with_conn(|conn| {
@@ -601,7 +610,8 @@ mod tests {
             edges: vec![],
             viewport: None,
         };
-        db.with_conn(|conn| save(conn, &canvas_id, &smaller)).unwrap();
+        db.with_conn(|conn| save(conn, &canvas_id, &smaller))
+            .unwrap();
         let loaded = db.with_conn(|conn| load(conn, &canvas_id)).unwrap();
         assert_eq!(loaded.nodes.len(), 1);
         assert_eq!(loaded.nodes[0].id, "n3");
@@ -625,14 +635,20 @@ mod tests {
             }],
             viewport: None,
         };
-        assert!(db.with_conn(|conn| save(conn, &canvas_id, &bad_edge)).is_err());
+        assert!(
+            db.with_conn(|conn| save(conn, &canvas_id, &bad_edge))
+                .is_err()
+        );
 
         let bad_type = CanvasGraph {
             nodes: vec![node("n1", "unknown")],
             edges: vec![],
             viewport: None,
         };
-        assert!(db.with_conn(|conn| save(conn, &canvas_id, &bad_type)).is_err());
+        assert!(
+            db.with_conn(|conn| save(conn, &canvas_id, &bad_type))
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -657,7 +673,10 @@ mod tests {
         db.with_conn(|conn| save(conn, &canvas_id, &graph)).unwrap();
 
         let mut moved = node("n1", "text");
-        moved.position = Point { x: 1000.0, y: 1000.0 };
+        moved.position = Point {
+            x: 1000.0,
+            y: 1000.0,
+        };
         let result = db
             .with_conn(|conn| {
                 apply_patch(
@@ -838,7 +857,10 @@ mod tests {
             .with_conn(|conn| search(conn, &canvas_id, "霓虹", None))
             .unwrap();
         assert_eq!(hits.len(), 2);
-        assert!(hits.iter().any(|hit| hit.id == "n-neon" && hit.summary == "夜晚霓虹街道"));
+        assert!(
+            hits.iter()
+                .any(|hit| hit.id == "n-neon" && hit.summary == "夜晚霓虹街道")
+        );
         let prompt_hit = hits.iter().find(|hit| hit.id == "n-prompt").unwrap();
         assert!((prompt_hit.x - 600.0).abs() < 1e-6);
         assert!((prompt_hit.y - 300.0).abs() < 1e-6);
@@ -860,7 +882,11 @@ mod tests {
     fn backfills_generated_asset_into_canvas_node() {
         let (db, canvas_id, root) = setup();
         let project_id = db
-            .with_conn(|conn| Ok::<_, crate::error::AppError>(repository::get_canvas(conn, &canvas_id)?.project_id))
+            .with_conn(|conn| {
+                Ok::<_, crate::error::AppError>(
+                    repository::get_canvas(conn, &canvas_id)?.project_id,
+                )
+            })
             .unwrap();
         let graph = CanvasGraph {
             nodes: vec![CanvasNode {
@@ -898,7 +924,11 @@ mod tests {
     fn handles_100k_nodes_with_edges_viewport_query() {
         let (db, canvas_id, root) = setup();
         let project_id = db
-            .with_conn(|conn| Ok::<_, crate::error::AppError>(repository::get_canvas(conn, &canvas_id)?.project_id))
+            .with_conn(|conn| {
+                Ok::<_, crate::error::AppError>(
+                    repository::get_canvas(conn, &canvas_id)?.project_id,
+                )
+            })
             .unwrap();
         let count = 100_000u32;
         db.with_conn(|conn| seed_stress(conn, &canvas_id, count))
@@ -1093,7 +1123,10 @@ mod tests {
         let overview = db
             .with_conn(|conn| overview(conn, &canvas_id, None))
             .unwrap();
-        eprintln!("overview query (100k nodes): {:?}", overview_started.elapsed());
+        eprintln!(
+            "overview query (100k nodes): {:?}",
+            overview_started.elapsed()
+        );
         assert!(!overview.is_empty());
         assert!(overview.len() <= 1500);
 
@@ -1169,7 +1202,9 @@ mod canvas_library_tests {
         db.with_conn(|conn| save(conn, &second.id, &graph)).unwrap();
         let first = db.with_conn(|conn| load(conn, &first_id)).unwrap();
         assert!(first.nodes.is_empty());
-        let listed = db.with_conn(|conn| list_canvases(conn, &project_id)).unwrap();
+        let listed = db
+            .with_conn(|conn| list_canvases(conn, &project_id))
+            .unwrap();
         let second_summary = listed.iter().find(|c| c.id == second.id).unwrap();
         assert_eq!(second_summary.node_count, 1);
         let first_summary = listed.iter().find(|c| c.id == first_id).unwrap();
@@ -1182,15 +1217,21 @@ mod canvas_library_tests {
         assert_eq!(renamed.name, "重命名画布");
 
         // 删除画布（保留至少一个）
-        db.with_conn(|conn| delete_canvas(conn, &second.id)).unwrap();
-        let listed = db.with_conn(|conn| list_canvases(conn, &project_id)).unwrap();
+        db.with_conn(|conn| delete_canvas(conn, &second.id))
+            .unwrap();
+        let listed = db
+            .with_conn(|conn| list_canvases(conn, &project_id))
+            .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, first_id);
         let error = db.with_conn(|conn| delete_canvas(conn, &first_id));
         assert!(error.is_err(), "至少保留一个画布");
 
         // 重命名校验
-        assert!(db.with_conn(|conn| rename_canvas(conn, &first_id, "  ")).is_err());
+        assert!(
+            db.with_conn(|conn| rename_canvas(conn, &first_id, "  "))
+                .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

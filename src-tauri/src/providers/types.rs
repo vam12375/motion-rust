@@ -110,11 +110,7 @@ pub trait VideoProvider: Send + Sync {
         request: &GenerationRequest,
     ) -> Result<PollResult, ProviderFailure>;
 
-    async fn cancel(
-        &self,
-        ctx: &ProviderContext,
-        remote_id: &str,
-    ) -> Result<(), ProviderFailure>;
+    async fn cancel(&self, ctx: &ProviderContext, remote_id: &str) -> Result<(), ProviderFailure>;
 
     async fn download(
         &self,

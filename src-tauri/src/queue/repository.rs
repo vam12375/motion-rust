@@ -199,7 +199,14 @@ pub fn mark_failed(
     if changed == 0 {
         return Ok(false);
     }
-    finish_latest_attempt(conn, job_id, "failed", Some(error_type), Some(error_message), None)?;
+    finish_latest_attempt(
+        conn,
+        job_id,
+        "failed",
+        Some(error_type),
+        Some(error_message),
+        None,
+    )?;
     Ok(true)
 }
 
@@ -276,7 +283,9 @@ pub fn active_counts(conn: &Connection) -> AppResult<HashMap<String, i64>> {
     let mut stmt = conn.prepare(
         "SELECT provider_id, COUNT(*) FROM generation_jobs WHERE status IN ('submitting','running','downloading','cancel_requested') GROUP BY provider_id",
     )?;
-    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
     let mut map = HashMap::new();
     for row in rows {
         let (provider, count) = row?;
