@@ -1,6 +1,6 @@
 # Motion Rust
 
-本地优先的 AI 视频制作工作台桌面应用。产品与架构方案见 [`docs/product-architecture.md`](docs/product-architecture.md)。
+本地优先的 AI 视频制作工作台桌面应用。参阅[产品架构](docs/product-architecture.md)、[更新日志](CHANGELOG.md)和[协作与发布规范](AGENTS.md)。
 
 ## 技术栈
 
@@ -26,7 +26,7 @@
 - [x] 画布界面收尾：隐藏 React Flow 右下角水印（`proOptions.hideAttribution`）；侧边栏顶栏与主区标题栏对齐（64px 同高），折叠按钮移入侧边栏顶栏右侧（展开态）/居中（收起态），不再悬浮在边框上；画布库卡片节点数徽标固定右上角避免与中央预览重叠
 - [x] 画布库与全屏画布：项目下支持多个独立画布（`canvases_list` / `canvas_create` / `canvas_rename` / `canvas_delete`，节点、连线、视口按画布隔离，数据库迁移 `0006_canvas_library.sql` 自动为旧项目创建默认画布）；打开项目先进入「画布库」主页，新建或选择画布后进入全屏画布（隐藏顶部标题栏与多余边框）；左侧边栏宽度由 248px 收窄到 216px，右上角新增折叠按钮（⌘/Ctrl+B），折叠后为 56px 图标栏并持久化偏好
 - [x] UI 精调：自定义下拉选择器（`Select`，支持键盘 / 首字母定位 / Portal 弹层）全面替换系统原生 `select`；统一 `Field` / `FieldLabel` 表单标签、`.meta-text` 元数据排版与 `.chip` 行内标签；表单控件边框对比度 ≥ 3:1、浅色主题主色与语义色加深至 ≥ 4.5:1；统一键盘 `:focus-visible` 焦点环、`prefers-reduced-motion`、对话框高度约束与 `overscroll-behavior: contain`；修复 9px 过小文字与省略号排版；补充 `aria-label` / `aria-pressed` / `aria-current` / `role="alert"` 等无障碍语义
-- [x] 工程化：前端按 React Flow / React 生态 / Tauri API 分包（主包约 199kB，消除 >500kB 警告）；设置页新增「运行环境诊断」（FFmpeg / ffprobe 可用性与版本）；`pnpm verify` 一键执行类型检查、构建、Rust 测试、clippy 与 Playwright e2e
+- [x] 工程化：前端按 React Flow / React 生态 / Tauri API 分包（主包约 199kB，消除 >500kB 警告）；设置页新增「运行环境诊断」（FFmpeg / ffprobe 可用性与版本）；`pnpm verify` 覆盖类型检查、Oxlint、Rust 格式与测试、Clippy、浏览器端到端测试及前端和桌面构建
 - [x] 端到端测试：Playwright（浏览器 Mock 后端）+ Rust IPC / 全流程测试
 - [ ] 阶段 6：扩展（第二批服务商、插件接口、团队共享等）
 
@@ -74,19 +74,24 @@
 环境要求：Node.js + pnpm、Rust 工具链（stable）、macOS 需安装 Xcode Command Line Tools；完整使用素材与导出功能需要本机安装 FFmpeg / ffprobe。
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
+pnpm exec playwright install chromium --only-shell  # 首次运行浏览器测试前安装
 pnpm tauri dev      # 启动桌面应用（开发模式）
 pnpm build          # 前端类型检查 + 构建
 pnpm typecheck      # 仅 TypeScript 类型检查
-pnpm e2e            # Playwright 端到端测试（使用系统 Chrome + 浏览器 Mock 后端）
-PLAYWRIGHT_CHANNEL='' pnpm e2e  # 使用 Playwright 安装的 Chromium
-pnpm verify         # 类型检查 + 构建 + cargo test + clippy + e2e 全量校验
-
-cargo test --manifest-path src-tauri/Cargo.toml      # Rust 单元测试 + IPC + 全流程测试
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+pnpm lint           # Oxlint 检查前端、E2E 与 Vite、Playwright 配置，警告也会失败
+pnpm fmt:check      # 只检查 Rust 格式，不写文件
+pnpm test:rust      # Rust 单元测试、IPC 与全流程集成测试
+pnpm clippy         # 检查全部 Rust 目标，警告视为错误
+pnpm e2e            # Playwright 无头 Chromium + 浏览器 Mock 后端
+PLAYWRIGHT_CHANNEL=chrome pnpm e2e  # 可选用系统 Chrome
+pnpm build:desktop  # Tauri 调用 pnpm build，随后打包当前平台的桌面应用
+pnpm verify         # 运行全部门禁，任何一步失败即停止
 ```
 
-首次运行前确认 Rust 默认工具链已设置：`rustup default stable`。
+Rust stable 需安装 `rustfmt` 与 `clippy`，缺少时运行 `rustup component add rustfmt clippy`。`pnpm verify` 会检查 `ffmpeg` 和 `ffprobe`，避免媒体测试因工具缺失而跳过。Playwright 在 1422 端口单独启动当前工作区的 Vite，不复用 1420 上的开发服务。
+
+桌面构建默认输出到 `src-tauri/target/release/bundle/`。发布前请在目标系统实际启动应用，并按 [AGENTS.md](AGENTS.md) 核对版本、安装包和 Tag。
 
 浏览器开发模式可在当前页面会话内预览实际导入的音视频。刷新后只保留项目记录和模拟封面，媒体需要重新导入。浏览器通过 Web Audio 分析音频，超过 96 MiB 时跳过波形。桌面端通过 FFmpeg 流式提取波形，每秒 100 个峰值。旧数据库会自动迁移，原有片段默认没有关键帧。
 
@@ -134,8 +139,8 @@ src-tauri/
     timeline/       多轨时间线与导出记录
     media/          FFmpeg / ffprobe 封装与字幕文字栅格化
     storage/        SQLite 封装与迁移（PRAGMA user_version）
-    security/       预留模块
-  migrations/       0001_init.sql ~ 0006_canvas_library.sql（6 个迁移）
+    security/       系统钥匙串与密钥脱敏
+  migrations/       按编号顺序执行的 SQLite 迁移脚本
   tests/            IPC 与全流程集成测试
 ```
 
