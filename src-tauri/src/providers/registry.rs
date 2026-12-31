@@ -1,41 +1,34 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
-use crate::providers::gateway::{self, TokonVideoProvider};
+use crate::providers::catalog;
 use crate::providers::types::{ModelCapability, ProviderInfo, VideoProvider};
 
 fn registry() -> &'static RwLock<HashMap<String, Arc<dyn VideoProvider>>> {
     static PROVIDERS: OnceLock<RwLock<HashMap<String, Arc<dyn VideoProvider>>>> = OnceLock::new();
-    PROVIDERS.get_or_init(|| {
-        let mut map: HashMap<String, Arc<dyn VideoProvider>> = HashMap::new();
-        map.insert(
-            gateway::PROVIDER_ID.to_string(),
-            Arc::new(TokonVideoProvider),
-        );
-        RwLock::new(map)
-    })
+    PROVIDERS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 pub fn all() -> Vec<Arc<dyn VideoProvider>> {
-    let Ok(guard) = registry().read() else {
-        return Vec::new();
-    };
-    let mut entries: Vec<(String, Arc<dyn VideoProvider>)> = guard
-        .iter()
-        .map(|(id, provider)| (id.clone(), provider.clone()))
+    let mut providers: Vec<Arc<dyn VideoProvider>> = catalog::video_providers()
+        .into_iter()
+        .map(|provider| provider as Arc<dyn VideoProvider>)
         .collect();
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    entries.into_iter().map(|(_, provider)| provider).collect()
+    if let Ok(guard) = registry().read() {
+        providers.extend(guard.values().cloned());
+    }
+    providers
 }
 
 pub fn get(id: &str) -> Option<Arc<dyn VideoProvider>> {
+    if let Ok(provider) = catalog::select(Some(id), |routes| &routes.video) {
+        return Some(provider);
+    }
     registry().read().ok()?.get(id).cloned()
 }
 
 pub fn list_info() -> Vec<ProviderInfo> {
-    let mut list: Vec<ProviderInfo> = all().iter().map(|provider| provider.info()).collect();
-    list.sort_by(|a, b| a.id.cmp(&b.id));
-    list
+    all().iter().map(|provider| provider.info()).collect()
 }
 
 pub fn find_model(provider_id: &str, model_id: &str) -> Option<ModelCapability> {
@@ -47,16 +40,10 @@ pub fn find_model(provider_id: &str, model_id: &str) -> Option<ModelCapability> 
         .find(|model| model.id == model_id)
 }
 
-/// 默认服务商与模型：取当前已配置的 Tokon 视频模型；未配置时返回空字符串，
-/// 由调用方给出明确的配置引导错误。
 pub fn default_provider_and_model() -> (String, String) {
-    let config = gateway::runtime().config;
-    let model = config.video_model.trim();
-    if model.is_empty() {
-        (String::new(), String::new())
-    } else {
-        (gateway::PROVIDER_ID.to_string(), model.to_string())
-    }
+    catalog::select(None, |routes| &routes.video)
+        .map(|provider| (provider.id.clone(), provider.config.video_model.clone()))
+        .unwrap_or_default()
 }
 
 /// 测试辅助：注册额外服务商（例如离线 Mock），正式运行时不会调用。
@@ -71,10 +58,7 @@ pub fn register_test_provider(id: &str, provider: Arc<dyn VideoProvider>) {
 #[doc(hidden)]
 pub fn register_mock_for_tests() {
     if get("mock").is_none() {
-        register_test_provider(
-            "mock",
-            Arc::new(crate::providers::mock::MockProvider),
-        );
+        register_test_provider("mock", Arc::new(crate::providers::mock::MockProvider));
     }
 }
 

@@ -86,6 +86,8 @@ pub fn list_attempts(conn: &Connection, job_id: &str) -> AppResult<Vec<JobAttemp
 
 pub fn insert_job(conn: &Connection, job: &NewJob) -> AppResult<Job> {
     let now = now_iso();
+    let mut params = job.params.clone();
+    crate::providers::catalog::snapshot_video(&job.provider_id, &mut params)?;
     conn.execute(
         "INSERT INTO generation_jobs (id, project_id, batch_id, shot_id, canvas_node_id, provider_id, model, prompt, negative_prompt, params, status, progress, attempt_count, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'queued', 0, 0, ?11, ?11)",
@@ -99,7 +101,7 @@ pub fn insert_job(conn: &Connection, job: &NewJob) -> AppResult<Job> {
             job.model,
             job.prompt,
             job.negative_prompt,
-            serde_json::to_string(&job.params).unwrap_or_else(|_| "{}".into()),
+            serde_json::to_string(&params).unwrap_or_else(|_| "{}".into()),
             now,
         ],
     )?;
@@ -114,10 +116,13 @@ pub fn mark_submitting(conn: &Connection, job_id: &str) -> AppResult<i64> {
         params![job_id],
         |row| row.get(0),
     )?;
-    conn.execute(
-        "UPDATE generation_jobs SET status = 'submitting', progress = 0, error_type = NULL, error_message = NULL, next_poll_at = NULL, updated_at = ?2 WHERE id = ?1",
+    let changed = conn.execute(
+        "UPDATE generation_jobs SET status = 'submitting', progress = 0, error_type = NULL, error_message = NULL, next_poll_at = NULL, updated_at = ?2 WHERE id = ?1 AND status = 'queued'",
         params![job_id, now],
     )?;
+    if changed == 0 {
+        return Ok(0);
+    }
     conn.execute(
         "INSERT INTO job_attempts (id, job_id, attempt_no, started_at, status) VALUES (?1, ?2, ?3, ?4, 'running')",
         params![new_id(), job_id, attempt_no, now],
@@ -280,12 +285,17 @@ pub fn active_counts(conn: &Connection) -> AppResult<HashMap<String, i64>> {
     Ok(map)
 }
 
-pub fn queued_jobs(conn: &Connection, limit: i64) -> AppResult<Vec<Job>> {
+/// 每家供应商各取一页，避免长队列阻塞其他尚有空闲并发额度的供应商。
+pub fn queued_jobs(conn: &Connection, per_provider: i64) -> AppResult<Vec<Job>> {
     let now = now_iso();
     let mut stmt = conn.prepare(&format!(
-        "SELECT {JOB_COLUMNS} FROM generation_jobs WHERE status = 'queued' AND (next_poll_at IS NULL OR next_poll_at <= ?2) ORDER BY created_at ASC, id ASC LIMIT ?1"
+        "WITH pending AS (
+           SELECT id, ROW_NUMBER() OVER (PARTITION BY provider_id ORDER BY created_at, id) AS position
+           FROM generation_jobs WHERE status = 'queued' AND (next_poll_at IS NULL OR next_poll_at <= ?2)
+         ) SELECT {JOB_COLUMNS} FROM generation_jobs WHERE id IN (SELECT id FROM pending WHERE position <= ?1)
+           ORDER BY created_at, id"
     ))?;
-    let rows = stmt.query_map(params![limit, now], row_to_job)?;
+    let rows = stmt.query_map(params![per_provider, now], row_to_job)?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row?);
@@ -384,10 +394,13 @@ pub fn requeue_after_failure(
     next_poll_at: &str,
 ) -> AppResult<()> {
     let now = now_iso();
-    conn.execute(
-        "UPDATE generation_jobs SET status = 'queued', progress = 0, remote_task_id = NULL, error_type = ?2, error_message = ?3, next_poll_at = ?4, updated_at = ?5 WHERE id = ?1",
+    let changed = conn.execute(
+        "UPDATE generation_jobs SET status = 'queued', progress = 0, remote_task_id = NULL, error_type = ?2, error_message = ?3, next_poll_at = ?4, updated_at = ?5 WHERE id = ?1 AND status = 'submitting'",
         params![job_id, error_type, error_message, next_poll_at, now],
     )?;
+    if changed == 0 {
+        return Ok(());
+    }
     finish_latest_attempt(
         conn,
         job_id,

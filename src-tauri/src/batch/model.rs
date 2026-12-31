@@ -111,6 +111,8 @@ pub struct PromptLine {
     /// 来自画布 videoGen 节点时记录节点 id，生成完成后回填结果。
     #[serde(default)]
     pub canvas_node_id: Option<String>,
+    #[serde(default)]
+    pub reference_asset_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

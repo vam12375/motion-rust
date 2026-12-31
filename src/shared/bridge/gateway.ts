@@ -1,11 +1,31 @@
 import type { Asset } from "./assets";
 import { invoke, listen } from "./runtime";
 
+export interface GatewayRoutes {
+  openai: string;
+  anthropic: string;
+  image: string;
+  video: string;
+}
+
+export type Capability = keyof GatewayRoutes;
+export interface GatewayDirectory {
+  providers: GatewayPublicConfig[];
+  routes: GatewayRoutes;
+}
+
+export const modelFields = {
+  openai: "textModelOpenai", anthropic: "textModelAnthropic", image: "imageModel", video: "videoModel",
+} as const;
+
 export interface GatewayPublicConfig {
+  id: string;
+  displayName: string;
   baseUrl: string;
   textModelOpenai: string;
   textModelAnthropic: string;
   imageModel: string;
+  imageApi: "async" | "openai";
   videoModel: string;
   videoResolution: string;
   videoApi: string;
@@ -14,10 +34,13 @@ export interface GatewayPublicConfig {
 }
 
 export interface GatewayConfigInput {
+  id?: string;
+  displayName?: string;
   baseUrl: string;
   textModelOpenai?: string | null;
   textModelAnthropic?: string | null;
   imageModel?: string | null;
+  imageApi?: "async" | "openai";
   videoModel?: string | null;
   videoResolution?: string | null;
   videoApi?: string | null;
@@ -39,6 +62,7 @@ export interface GatewayTextResult {
 }
 
 export interface ImageProgressEvent {
+  requestId?: string | null;
   /** submitting | polling | downloading | saving */
   stage: string;
   message: string;
@@ -62,18 +86,21 @@ export interface ImageGenInput {
 }
 
 export const gatewayApi = {
+  list: () => invoke<GatewayDirectory>("gateway_list"),
+  setRoutes: (routes: GatewayRoutes) => invoke<void>("gateway_set_routes", { routes }),
+  remove: (id: string) => invoke<void>("gateway_delete", { id }),
   getConfig: () => invoke<GatewayPublicConfig>("gateway_get_config"),
   setConfig: (input: GatewayConfigInput) =>
     invoke<GatewayPublicConfig>("gateway_set_config", { input }),
-  fetchModels: () => invoke<GatewayModelOption[]>("gateway_fetch_models"),
-  testText: (protocol: "openai" | "anthropic", model?: string, prompt?: string) =>
+  fetchModels: (providerId?: string) => invoke<GatewayModelOption[]>("gateway_fetch_models", { providerId }),
+  testText: (protocol: "openai" | "anthropic", model?: string, prompt?: string, providerId?: string) =>
     invoke<GatewayTextResult>("gateway_test_text", {
-      protocol,
+      protocol, providerId,
       model: model ?? null,
       prompt: prompt ?? null,
     }),
-  generateImage: (projectId: string, input: ImageGenInput) =>
-    invoke<Asset[]>("gateway_generate_image", { projectId, input }),
+  generateImage: (projectId: string, input: ImageGenInput, providerId?: string, requestId?: string) =>
+    invoke<Asset[]>("gateway_generate_image", { projectId, input, providerId, requestId }),
   onImageProgress: (handler: (event: ImageProgressEvent) => void) =>
     listen<ImageProgressEvent>("gateway-image-progress", handler),
 };

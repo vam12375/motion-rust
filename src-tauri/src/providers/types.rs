@@ -43,6 +43,7 @@ pub struct GenerationRequest {
     pub prompt: String,
     pub negative_prompt: String,
     pub params: serde_json::Value,
+    pub reference_image: Option<super::reference::ReferenceImage>,
 }
 
 impl GenerationRequest {

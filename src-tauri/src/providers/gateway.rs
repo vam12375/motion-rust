@@ -1,4 +1,4 @@
-//! Tokon 中转站接入：OpenAI 兼容文本、Anthropic 兼容文本、图片生成、视频生成（Seedance / HappyWan）。
+//! 兼容网关接入：OpenAI 兼容文本、Anthropic 兼容文本、图片生成、视频生成（Seedance / HappyWan）。
 //!
 //! 接口文档：https://tokon.tech/docs
 //! - OpenAI 兼容 Base URL：`https://tokon.tech/v1`
@@ -9,12 +9,10 @@
 //!   下载 `GET /v1/images/generations/tasks/{id}/content/{index}`
 
 use std::path::Path;
-use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -23,11 +21,10 @@ use crate::providers::types::{
     GenerationRequest, ModelCapability, PollResult, ProviderContext, ProviderFailure, ProviderInfo,
     VideoProvider,
 };
-use crate::security;
+use crate::providers::catalog::GatewayProvider;
 use crate::util::new_id;
 
 pub const PROVIDER_ID: &str = "tokon";
-const KEY_ACCOUNT: &str = "tokon.apiKey";
 const DEFAULT_BASE_URL: &str = "https://tokon.tech";
 
 const IMAGE_POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -44,6 +41,7 @@ pub struct GatewayConfig {
     pub text_model_openai: String,
     pub text_model_anthropic: String,
     pub image_model: String,
+    pub image_api: String,
     pub video_model: String,
     pub video_resolution: String,
     /// `auto`（根据模型名判断）/ `seedance` / `happywan`
@@ -57,6 +55,7 @@ impl Default for GatewayConfig {
             text_model_openai: String::new(),
             text_model_anthropic: String::new(),
             image_model: String::new(),
+            image_api: "async".into(),
             video_model: String::new(),
             video_resolution: String::new(),
             video_api: "auto".to_string(),
@@ -67,20 +66,20 @@ impl Default for GatewayConfig {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayPublicConfig {
-    pub base_url: String,
-    pub text_model_openai: String,
-    pub text_model_anthropic: String,
-    pub image_model: String,
-    pub video_model: String,
-    pub video_resolution: String,
-    pub video_api: String,
+    pub id: String,
+    pub display_name: String,
+    #[serde(flatten)]
+    pub config: GatewayConfig,
     pub has_key: bool,
     pub key_hint: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayConfigInput {
+    /// 兼容旧客户端：省略为原 Tokon，空字符串创建新供应商。
+    pub id: Option<String>,
+    pub display_name: Option<String>,
     pub base_url: String,
     #[serde(default)]
     pub text_model_openai: Option<String>,
@@ -88,6 +87,8 @@ pub struct GatewayConfigInput {
     pub text_model_anthropic: Option<String>,
     #[serde(default)]
     pub image_model: Option<String>,
+    #[serde(default)]
+    pub image_api: Option<String>,
     #[serde(default)]
     pub video_model: Option<String>,
     #[serde(default)]
@@ -211,51 +212,6 @@ impl ImageProgressState<'_> {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct RuntimeConfig {
-    pub config: GatewayConfig,
-    pub api_key: Option<String>,
-}
-
-static RUNTIME: OnceLock<RwLock<RuntimeConfig>> = OnceLock::new();
-
-fn runtime_lock() -> &'static RwLock<RuntimeConfig> {
-    RUNTIME.get_or_init(|| RwLock::new(RuntimeConfig::default()))
-}
-
-pub fn runtime() -> RuntimeConfig {
-    runtime_lock()
-        .read()
-        .map(|guard| guard.clone())
-        .unwrap_or_default()
-}
-
-pub fn reload_runtime(conn: &Connection) -> AppResult<RuntimeConfig> {
-    let config = load_config(conn)?;
-    let api_key = match security::get_secret(KEY_ACCOUNT) {
-        Ok(key) => key,
-        Err(err) => {
-            eprintln!("[gateway] 读取系统钥匙串失败：{err}");
-            None
-        }
-    };
-    let current = RuntimeConfig { config, api_key };
-    if let Ok(mut guard) = runtime_lock().write() {
-        *guard = current.clone();
-    }
-    Ok(current)
-}
-
-fn install_runtime(config: GatewayConfig, api_key: Option<String>) -> RuntimeConfig {
-    let current = RuntimeConfig { config, api_key };
-    if let Ok(mut guard) = runtime_lock().write() {
-        *guard = current.clone();
-    }
-    current
-}
-
-/* ------------------------------ 配置持久化 ------------------------------ */
-
 pub fn normalize_base_url(raw: &str) -> AppResult<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -269,11 +225,12 @@ pub fn normalize_base_url(raw: &str) -> AppResult<String> {
     if parsed.host_str().is_none() {
         return Err(AppError::Validation("Base URL 缺少主机名".into()));
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(AppError::Validation("Base URL 不能包含用户名、密码、查询参数或片段".into()));
+    }
     let path = parsed.path().trim_end_matches('/').to_string();
     let path = path.strip_suffix("/v1").unwrap_or(&path).to_string();
     parsed.set_path(&path);
-    parsed.set_query(None);
-    parsed.set_fragment(None);
     let normalized = parsed.as_str().trim_end_matches('/').to_string();
     Ok(normalized)
 }
@@ -286,114 +243,12 @@ fn endpoint(base_url: &str, path: &str) -> String {
     )
 }
 
-pub fn load_config(conn: &Connection) -> AppResult<GatewayConfig> {
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT config FROM provider_configs WHERE provider_id = ?1",
-            params![PROVIDER_ID],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let mut config: GatewayConfig = raw
-        .and_then(|text| serde_json::from_str::<GatewayConfig>(&text).ok())
-        .unwrap_or_default();
-    if config.base_url.trim().is_empty() {
-        config.base_url = DEFAULT_BASE_URL.to_string();
-    }
-    if config.video_api.trim().is_empty() {
-        config.video_api = "auto".to_string();
-    }
-    Ok(config)
-}
-
-fn save_config(conn: &Connection, config: &GatewayConfig) -> AppResult<()> {
-    let now = crate::util::now_iso();
-    let raw = serde_json::to_string(config)
-        .map_err(|err| AppError::Internal(format!("序列化服务商配置失败：{err}")))?;
-    conn.execute(
-        "INSERT INTO provider_configs (id, provider_id, display_name, enabled, config, created_at, updated_at)
-         VALUES ('provider-tokon', ?1, 'Tokon 中转站', 1, ?2, ?3, ?3)
-         ON CONFLICT(provider_id) DO UPDATE SET
-           config = excluded.config,
-           enabled = 1,
-           updated_at = excluded.updated_at",
-        params![PROVIDER_ID, raw, now],
-    )?;
-    Ok(())
-}
-
-pub fn get_public_config(conn: &Connection) -> AppResult<GatewayPublicConfig> {
-    let config = load_config(conn)?;
-    let key = security::get_secret(KEY_ACCOUNT).unwrap_or(None);
-    Ok(public_config(config, key))
-}
-
-fn public_config(config: GatewayConfig, key: Option<String>) -> GatewayPublicConfig {
-    GatewayPublicConfig {
-        base_url: config.base_url,
-        text_model_openai: config.text_model_openai,
-        text_model_anthropic: config.text_model_anthropic,
-        image_model: config.image_model,
-        video_model: config.video_model,
-        video_resolution: config.video_resolution,
-        video_api: config.video_api,
-        has_key: key.as_deref().is_some_and(|value| !value.trim().is_empty()),
-        key_hint: key.as_deref().map(security::mask_secret),
-    }
-}
-
-fn clean_model(value: Option<String>, fallback: String) -> String {
-    match value {
-        Some(model) => model.trim().chars().take(200).collect(),
-        None => fallback,
-    }
-}
-
-pub fn update_config(
-    conn: &Connection,
-    input: GatewayConfigInput,
-) -> AppResult<GatewayPublicConfig> {
-    let mut config = load_config(conn)?;
-    config.base_url = normalize_base_url(&input.base_url)?;
-    config.text_model_openai = clean_model(input.text_model_openai, config.text_model_openai);
-    config.text_model_anthropic =
-        clean_model(input.text_model_anthropic, config.text_model_anthropic);
-    config.image_model = clean_model(input.image_model, config.image_model);
-    config.video_model = clean_model(input.video_model, config.video_model);
-    config.video_resolution = clean_model(input.video_resolution, config.video_resolution)
-        .to_lowercase();
-    config.video_api = clean_model(input.video_api, config.video_api).to_lowercase();
-    if !["auto", "seedance", "happywan"].contains(&config.video_api.as_str()) {
-        return Err(AppError::Validation("videoApi 仅支持 auto / seedance / happywan".into()));
-    }
-
-    let mut key_changed = false;
-    if input.clear_key.unwrap_or(false) {
-        security::delete_secret(KEY_ACCOUNT)?;
-        key_changed = true;
-    } else if let Some(key) = input.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
-        if key.chars().count() > 4096 {
-            return Err(AppError::Validation("API Key 过长".into()));
-        }
-        security::set_secret(KEY_ACCOUNT, key)?;
-        key_changed = true;
-    }
-
-    save_config(conn, &config)?;
-
-    let existing_key = if key_changed {
-        security::get_secret(KEY_ACCOUNT).unwrap_or(None)
-    } else {
-        runtime().api_key
-    };
-    let current = install_runtime(config, existing_key);
-    Ok(public_config(current.config, current.api_key))
-}
-
 /* ------------------------------ HTTP 工具 ------------------------------ */
 
 fn http_client(timeout: Duration) -> AppResult<reqwest::Client> {
     reqwest::Client::builder()
+        // 禁止自动转交 x-api-key 和生成参数给其他主机。
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
         .build()
@@ -403,10 +258,27 @@ fn http_client(timeout: Duration) -> AppResult<reqwest::Client> {
 /// 下载结果文件（图片/视频可能较大且中转站带宽有限）使用独立客户端：
 /// 总时长放宽，真正的超时由逐块读取时的 `DOWNLOAD_IDLE_TIMEOUT` 判断。
 fn download_client() -> AppResult<reqwest::Client> {
-    http_client(Duration::from_secs(1800))
+    reqwest::Client::builder()
+        .referer(false)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(1800))
+        .build()
+        .map_err(|err| AppError::Internal(format!("HTTP 下载客户端初始化失败：{err}")))
 }
 
-fn failure_for_status(status: u16, body: &str) -> ProviderFailure {
+// 仅保留简短诊断，拦截供应商回显的密钥、带签名链接和图片数据。
+fn diagnostic(text: &str, key: Option<&str>) -> String {
+    if text.contains("data:image/") || text.contains("https://") || text.contains("http://") {
+        return "服务商返回了包含链接或媒体数据的错误，请在供应商后台查看详情".into();
+    }
+    let clean = match key.filter(|key| !key.is_empty()) {
+        Some(secret) => text.replace(secret, "••••"),
+        None => text.to_string(),
+    };
+    clean.chars().take(400).collect()
+}
+
+fn failure_for_status(status: u16, body: &str, key: Option<&str>) -> ProviderFailure {
     let parsed: Option<Value> = serde_json::from_str(body).ok();
     let message = parsed
         .as_ref()
@@ -420,14 +292,7 @@ fn failure_for_status(status: u16, body: &str) -> ProviderFailure {
                 .map(str::to_string)
         })
         .filter(|text| !text.trim().is_empty())
-        .unwrap_or_else(|| {
-            let text: String = body.chars().take(400).collect();
-            if text.trim().is_empty() {
-                format!("HTTP {status}")
-            } else {
-                text
-            }
-        });
+        .unwrap_or_else(|| "供应商接口请求失败".into());
     let code = parsed
         .as_ref()
         .and_then(|value| {
@@ -456,11 +321,16 @@ fn failure_for_status(status: u16, body: &str) -> ProviderFailure {
     } else {
         "provider_unknown"
     };
+    let message = if error_type == "auth" {
+        "请检查该供应商的 API Key、权限与额度".into()
+    } else {
+        diagnostic(&message, key)
+    };
     ProviderFailure::new(error_type, format!("HTTP {status}：{message}"))
 }
 
 fn network_failure(context: &str, err: reqwest::Error) -> ProviderFailure {
-    ProviderFailure::new("network", format!("{context}失败：{err}"))
+    ProviderFailure::new("network", format!("{context}失败：{}", err.without_url()))
 }
 
 fn extract_error_message(value: &Value) -> Option<String> {
@@ -555,12 +425,12 @@ pub async fn fetch_models(
         .header("anthropic-version", "2023-06-01")
         .send()
         .await
-        .map_err(|err| AppError::Validation(format!("获取模型列表失败：{err}")))?;
+        .map_err(|err| AppError::Validation(format!("获取模型列表失败：{}", err.without_url())))?;
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     if !status.is_success() {
         return Err(AppError::Validation(
-            failure_for_status(status.as_u16(), &body).message,
+            failure_for_status(status.as_u16(), &body, Some(api_key)).message,
         ));
     }
     let value: Value = serde_json::from_str(&body)
@@ -673,12 +543,12 @@ pub async fn chat_openai(
         .json(&payload)
         .send()
         .await
-        .map_err(|err| AppError::Validation(format!("OpenAI 文本接口请求失败：{err}")))?;
+        .map_err(|err| AppError::Validation(format!("OpenAI 文本接口请求失败：{}", err.without_url())))?;
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     if !status.is_success() {
         return Err(AppError::Validation(
-            failure_for_status(status.as_u16(), &body).message,
+            failure_for_status(status.as_u16(), &body, Some(api_key)).message,
         ));
     }
     let value: Value = serde_json::from_str(&body)
@@ -730,12 +600,12 @@ pub async fn chat_anthropic(
         .json(&payload)
         .send()
         .await
-        .map_err(|err| AppError::Validation(format!("Anthropic 文本接口请求失败：{err}")))?;
+        .map_err(|err| AppError::Validation(format!("Anthropic 文本接口请求失败：{}", err.without_url())))?;
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     if !status.is_success() {
         return Err(AppError::Validation(
-            failure_for_status(status.as_u16(), &body).message,
+            failure_for_status(status.as_u16(), &body, Some(api_key)).message,
         ));
     }
     let value: Value = serde_json::from_str(&body)
@@ -1003,7 +873,7 @@ async fn fetch_url_bytes<F: FnMut(u64, Option<u64>)>(
             .await
             .map_err(|err| network_failure("读取结果内容", err))?;
         let body = String::from_utf8_lossy(&bytes);
-        return Err(failure_for_status(status.as_u16(), &body));
+        return Err(failure_for_status(status.as_u16(), &body, bearer));
     }
     let total = response.content_length();
     let mut bytes: Vec<u8> = Vec::with_capacity(total.unwrap_or(0).min(64 * 1024 * 1024) as usize);
@@ -1059,7 +929,8 @@ pub async fn generate_image(
     };
     progress.emit(ImageProgress::new("submitting", "正在提交生图任务…"));
 
-    let client = http_client(Duration::from_secs(120))?;
+    let synchronous = config.image_api == "openai";
+    let client = http_client(if synchronous { IMAGE_POLL_TIMEOUT } else { Duration::from_secs(120) })?;
     let download = download_client()?;
     let mut payload = json!({ "model": model, "prompt": prompt });
     if let Some(size) = input.size.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
@@ -1077,7 +948,11 @@ pub async fn generate_image(
         payload["n"] = Value::from(n.clamp(1, 10));
     }
 
-    let submit_url = endpoint(&config.base_url, "v1/images/generations/tasks");
+    let submit_url = endpoint(&config.base_url, if synchronous {
+        "v1/images/generations"
+    } else {
+        "v1/images/generations/tasks"
+    });
     let response = client
         .post(&submit_url)
         .bearer_auth(api_key)
@@ -1085,17 +960,27 @@ pub async fn generate_image(
         .json(&payload)
         .send()
         .await
-        .map_err(|err| AppError::Validation(format!("生图任务提交失败：{err}")))?;
+        .map_err(|err| AppError::Validation(format!("生图任务提交失败：{}", err.without_url())))?;
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     if !status.is_success() {
         return Err(AppError::Validation(
-            failure_for_status(status.as_u16(), &body).message,
+            failure_for_status(status.as_u16(), &body, Some(api_key)).message,
         ));
     }
     let submitted: Value = serde_json::from_str(&body).map_err(|err| {
         AppError::Validation(format!("生图任务响应不是有效 JSON：{err}"))
     })?;
+
+    // 同步接口只解析响应中的图片，不根据意外出现的 id 启动轮询或二次提交。
+    if synchronous {
+        progress.emit(ImageProgress::new("downloading", "正在读取图片结果…"));
+        let images = collect_images(&download, config, api_key, &submitted, None, &progress).await?;
+        if images.is_empty() {
+            return Err(AppError::Validation("同步生图接口未返回图片，请检查供应商的生图接口类型".into()));
+        }
+        return Ok(ImageGenerationOutput { task_id: None, images });
+    }
 
     let task_id = submitted
         .get("id")
@@ -1152,12 +1037,12 @@ pub async fn generate_image(
             .bearer_auth(api_key)
             .send()
             .await
-            .map_err(|err| AppError::Validation(format!("查询生图任务失败：{err}")))?;
+            .map_err(|err| AppError::Validation(format!("查询生图任务失败：{}", err.without_url())))?;
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
             return Err(AppError::Validation(
-                failure_for_status(status.as_u16(), &body).message,
+                failure_for_status(status.as_u16(), &body, Some(api_key)).message,
             ));
         }
         let value: Value = serde_json::from_str(&body)
@@ -1165,6 +1050,7 @@ pub async fn generate_image(
         let task_status = extract_status(&value);
         if status_is_failure(&task_status) || status_is_canceled(&task_status) {
             let message = extract_error_message(&value)
+                .map(|message| diagnostic(&message, Some(api_key)))
                 .unwrap_or_else(|| format!("生图任务失败（状态：{task_status}）"));
             return Err(AppError::Validation(message));
         }
@@ -1245,6 +1131,9 @@ async fn collect_images(
                     source_url: Some(absolute),
                 }),
                 Err(first_error) => {
+                    if !same_gateway(config, &absolute) {
+                        return Err(AppError::Validation(format!("下载生成图片失败：{}", first_error.message)));
+                    }
                     // 部分渠道需要带 Bearer 访问受保护的结果 URL。
                     let second = fetch_url_bytes(client, &absolute, Some(api_key), |received, total| {
                         progress.emit(download_progress_event(
@@ -1304,6 +1193,12 @@ async fn collect_images(
     Ok(images)
 }
 
+// 结果链接可能指向第三方 CDN，只有网关同源地址才能收到该供应商密钥。
+fn same_gateway(config: &GatewayConfig, url: &str) -> bool {
+    matches!((reqwest::Url::parse(&config.base_url), reqwest::Url::parse(url)),
+        (Ok(base), Ok(result)) if base.origin() == result.origin())
+}
+
 fn resolve_result_url(config: &GatewayConfig, url: &str) -> String {
     if url.starts_with("http://") || url.starts_with("https://") {
         url.to_string()
@@ -1319,8 +1214,6 @@ pub fn image_extension(image: &GeneratedImage) -> &'static str {
 }
 
 /* ------------------------------ 视频生成适配器 ------------------------------ */
-
-pub struct TokonVideoProvider;
 
 fn is_happywan_style(model: &str, video_api: &str) -> bool {
     match video_api.trim().to_lowercase().as_str() {
@@ -1389,16 +1282,16 @@ fn build_video_submit_body(
 }
 
 #[async_trait]
-impl VideoProvider for TokonVideoProvider {
+impl VideoProvider for GatewayProvider {
     fn info(&self) -> ProviderInfo {
-        let config = runtime().config;
+        let config = &self.config;
         let video_model = config.video_model.trim();
         let models = if video_model.is_empty() {
             Vec::new()
         } else {
             vec![ModelCapability {
                 id: video_model.to_string(),
-                label: format!("{video_model}（Tokon）"),
+                label: format!("{video_model}（{}）", self.display_name),
                 durations: vec![4.0, 5.0, 8.0, 10.0],
                 aspect_ratios: vec![
                     "16:9".into(),
@@ -1407,15 +1300,15 @@ impl VideoProvider for TokonVideoProvider {
                     "4:3".into(),
                     "21:9".into(),
                 ],
-                supports_image_to_video: false,
+                supports_image_to_video: !is_happywan_style(video_model, &config.video_api),
                 supports_references: false,
                 price_per_job: None,
             }]
         };
         ProviderInfo {
-            id: PROVIDER_ID.to_string(),
-            display_name: "Tokon 中转站".to_string(),
-            description: "通过 Tokon 网关调用真实视频模型（Seedance / HappyWan 等）。".to_string(),
+            id: self.id.clone(),
+            display_name: self.display_name.clone(),
+            description: "Seedance / HappyWan 兼容视频接口".to_string(),
             models,
             concurrency: VIDEO_CONCURRENCY,
             is_mock: false,
@@ -1432,13 +1325,7 @@ impl VideoProvider for TokonVideoProvider {
         _ctx: &ProviderContext,
         request: &GenerationRequest,
     ) -> Result<String, ProviderFailure> {
-        let runtime = runtime();
-        let Some(api_key) = runtime.api_key.filter(|key| !key.trim().is_empty()) else {
-            return Err(ProviderFailure::new(
-                "auth",
-                "请先在设置中填写 Tokon API Key",
-            ));
-        };
+        let api_key = self.video_key(request)?;
         let prompt = request.prompt.trim();
         if prompt.is_empty() {
             return Err(ProviderFailure::new("input", "提示词不能为空"));
@@ -1447,21 +1334,34 @@ impl VideoProvider for TokonVideoProvider {
         if model.is_empty() {
             return Err(ProviderFailure::new("input", "视频模型不能为空"));
         }
-        let happywan = is_happywan_style(model, &runtime.config.video_api);
-        let body = build_video_submit_body(
+        let happywan = is_happywan_style(model, request.params["videoApi"].as_str().unwrap_or(&self.config.video_api));
+        let mut body = build_video_submit_body(
             model,
             happywan,
             prompt,
             request.duration_seconds(),
             &request.aspect_ratio(),
-            &runtime.config.video_resolution,
+            request.params["videoResolution"].as_str().unwrap_or(&self.config.video_resolution),
         );
+        if let Some(image) = request.reference_image.clone() {
+            if happywan {
+                return Err(ProviderFailure::new("input", "HappyWan 接口暂不支持首帧图片"));
+            }
+            let url = tauri::async_runtime::spawn_blocking(move || image.data_url())
+                .await.map_err(|e| ProviderFailure::new("input", format!("读取首帧失败：{e}")))?
+                .map_err(|e| ProviderFailure::new("input", e.to_string()))?;
+            body["content"].as_array_mut().unwrap().push(json!({
+                "type": "image_url", "image_url": { "url": url }, "role": "first_frame"
+            }));
+        } else if request.params["referenceAssetId"].is_string() {
+            return Err(ProviderFailure::new("input", "首帧图片无法加载"));
+        }
         let client = http_client(Duration::from_secs(60))
             .map_err(|err| ProviderFailure::new("provider_unknown", err.to_string()))?;
-        let url = video_create_url(&runtime.config, happywan);
+        let url = video_create_url(&self.config, happywan);
         let mut builder = client
             .post(&url)
-            .bearer_auth(&api_key)
+            .bearer_auth(api_key)
             .header("Content-Type", "application/json");
         if happywan {
             builder = builder.header("X-DashScope-Async", "enable");
@@ -1474,7 +1374,7 @@ impl VideoProvider for TokonVideoProvider {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(failure_for_status(status.as_u16(), &text));
+            return Err(failure_for_status(status.as_u16(), &text, Some(api_key)));
         }
         let value: Value = serde_json::from_str(&text)
             .map_err(|err| ProviderFailure::new("provider_unknown", format!("视频提交响应无效：{err}")))?;
@@ -1489,7 +1389,7 @@ impl VideoProvider for TokonVideoProvider {
             .ok_or_else(|| {
                 ProviderFailure::new(
                     "provider_unknown",
-                    format!("视频接口未返回 task id：{}", text.chars().take(200).collect::<String>()),
+                    "视频接口未返回 task id，请检查视频接口类型",
                 )
             })?;
         Ok(task_id.to_string())
@@ -1501,27 +1401,21 @@ impl VideoProvider for TokonVideoProvider {
         remote_id: &str,
         request: &GenerationRequest,
     ) -> Result<PollResult, ProviderFailure> {
-        let runtime = runtime();
-        let Some(api_key) = runtime.api_key.filter(|key| !key.trim().is_empty()) else {
-            return Err(ProviderFailure::new(
-                "auth",
-                "请先在设置中填写 Tokon API Key",
-            ));
-        };
-        let happywan = is_happywan_style(&request.model, &runtime.config.video_api);
+        let api_key = self.video_key(request)?;
+        let happywan = is_happywan_style(&request.model, request.params["videoApi"].as_str().unwrap_or(&self.config.video_api));
         let client = http_client(Duration::from_secs(30))
             .map_err(|err| ProviderFailure::new("provider_unknown", err.to_string()))?;
-        let url = video_query_url(&runtime.config, happywan, remote_id);
+        let url = video_query_url(&self.config, happywan, remote_id);
         let response = client
             .get(&url)
-            .bearer_auth(&api_key)
+            .bearer_auth(api_key)
             .send()
             .await
             .map_err(|err| network_failure("查询视频任务", err))?;
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(failure_for_status(status.as_u16(), &text));
+            return Err(failure_for_status(status.as_u16(), &text, Some(api_key)));
         }
         let value: Value = serde_json::from_str(&text)
             .map_err(|err| ProviderFailure::new("provider_unknown", format!("视频查询响应无效：{err}")))?;
@@ -1529,6 +1423,7 @@ impl VideoProvider for TokonVideoProvider {
         let progress = extract_progress(&value).unwrap_or(0.0);
         if status_is_failure(&task_status) {
             let message = extract_error_message(&value)
+                .map(|message| diagnostic(&message, Some(api_key)))
                 .unwrap_or_else(|| format!("视频任务失败（状态：{task_status}）"));
             let error_type = if message.to_lowercase().contains("quota") {
                 "quota"
@@ -1571,14 +1466,8 @@ impl VideoProvider for TokonVideoProvider {
         request: &GenerationRequest,
         output_path: &Path,
     ) -> Result<(), ProviderFailure> {
-        let runtime = runtime();
-        let Some(api_key) = runtime.api_key.filter(|key| !key.trim().is_empty()) else {
-            return Err(ProviderFailure::new(
-                "auth",
-                "请先在设置中填写 Tokon API Key",
-            ));
-        };
-        let happywan = is_happywan_style(&request.model, &runtime.config.video_api);
+        let api_key = self.video_key(request)?;
+        let happywan = is_happywan_style(&request.model, request.params["videoApi"].as_str().unwrap_or(&self.config.video_api));
         let client = http_client(Duration::from_secs(30))
             .map_err(|err| ProviderFailure::new("provider_unknown", err.to_string()))?;
         let download = download_client()
@@ -1590,19 +1479,20 @@ impl VideoProvider for TokonVideoProvider {
         }
 
         // 1) 查询任务结果，优先使用平台返回的直接视频链接。
-        let query_url = video_query_url(&runtime.config, happywan, remote_id);
-        if let Ok(response) = client.get(&query_url).bearer_auth(&api_key).send().await {
+        let query_url = video_query_url(&self.config, happywan, remote_id);
+        if let Ok(response) = client.get(&query_url).bearer_auth(api_key).send().await {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
             if status.is_success()
                 && let Ok(value) = serde_json::from_str::<Value>(&text)
                 && let Some(video_url) = extract_video_url(&value)
             {
-                let absolute = resolve_result_url(&runtime.config, &video_url);
+                let absolute = resolve_result_url(&self.config, &video_url);
                 let bytes = match fetch_url_bytes(&download, &absolute, None, |_, _| {}).await {
                     Ok((bytes, _)) => Some(bytes),
+                    Err(_) if !same_gateway(&self.config, &absolute) => None,
                     Err(_) => {
-                        match fetch_url_bytes(&download, &absolute, Some(&api_key), |_, _| {}).await
+                        match fetch_url_bytes(&download, &absolute, Some(api_key), |_, _| {}).await
                         {
                             Ok((bytes, _)) => Some(bytes),
                             Err(_) => None,
@@ -1620,11 +1510,11 @@ impl VideoProvider for TokonVideoProvider {
 
         // 2) 兜底：文档提供的下载接口 GET /v1/videos/{task_id}/content。
         let download_url = endpoint(
-            &runtime.config.base_url,
+            &self.config.base_url,
             &format!("v1/videos/{remote_id}/content"),
         );
         let (bytes, content_type) =
-            fetch_url_bytes(&download, &download_url, Some(&api_key), |_, _| {})
+            fetch_url_bytes(&download, &download_url, Some(api_key), |_, _| {})
                 .await
                 .map_err(|err| ProviderFailure::new("network", format!("下载视频失败：{}", err.message)))?;
         if content_type
@@ -1635,9 +1525,9 @@ impl VideoProvider for TokonVideoProvider {
             if let Ok(value) = serde_json::from_slice::<Value>(&bytes)
                 && let Some(video_url) = extract_video_url(&value)
             {
-                let absolute = resolve_result_url(&runtime.config, &video_url);
+                let absolute = resolve_result_url(&self.config, &video_url);
                 let (video_bytes, _) =
-                    fetch_url_bytes(&download, &absolute, Some(&api_key), |_, _| {}).await?;
+                    fetch_url_bytes(&download, &absolute, same_gateway(&self.config, &absolute).then_some(api_key), |_, _| {}).await?;
                 std::fs::write(output_path, video_bytes).map_err(|err| {
                     ProviderFailure::new("provider_unknown", format!("写入视频文件失败：{err}"))
                 })?;
@@ -1645,13 +1535,7 @@ impl VideoProvider for TokonVideoProvider {
             }
             return Err(ProviderFailure::new(
                 "provider_unknown",
-                format!(
-                    "视频下载接口返回了非预期 JSON：{}",
-                    String::from_utf8_lossy(&bytes)
-                        .chars()
-                        .take(200)
-                        .collect::<String>()
-                ),
+                "视频下载接口返回了非预期 JSON",
             ));
         }
         std::fs::write(output_path, &bytes).map_err(|err| {
@@ -1682,6 +1566,20 @@ mod tests {
         assert!(normalize_base_url("").is_err());
         assert!(normalize_base_url("ftp://example.com").is_err());
         assert!(normalize_base_url("not a url").is_err());
+        assert!(normalize_base_url("https://name:secret@example.org").is_err());
+        assert!(normalize_base_url("https://example.org?key=private").is_err());
+    }
+
+    #[test]
+    fn credentials_are_scoped_and_errors_redacted() {
+        let config = GatewayConfig::default();
+        assert!(same_gateway(&config, "https://tokon.tech:443/path"));
+        assert!(!same_gateway(&config, "https://tokon.tech.example.org/path"));
+        assert!(!same_gateway(&config, "http://tokon.tech/path"));
+        assert!(!same_gateway(&config, "https://tokon.tech:444/path"));
+        let err = failure_for_status(400, r#"{"error":{"message":"Request with secret-token failed"}}"#, Some("secret-token"));
+        assert!(!err.message.contains("secret-token"));
+        assert!(!diagnostic("https://example.org/artifact?key=secret", None).contains("secret"));
     }
 
     #[test]

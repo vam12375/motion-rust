@@ -36,6 +36,7 @@ import type {
 } from "./timeline";
 import type {
   GatewayConfigInput,
+  GatewayRoutes,
   GatewayModelOption,
   GatewayPublicConfig,
   GatewayTextResult,
@@ -127,10 +128,13 @@ interface JobRecord extends Job {
 }
 
 interface GatewayStored {
+  id: string;
+  displayName: string;
   baseUrl: string;
   textModelOpenai: string;
   textModelAnthropic: string;
   imageModel: string;
+  imageApi: "async" | "openai";
   videoModel: string;
   videoResolution: string;
   videoApi: string;
@@ -138,6 +142,8 @@ interface GatewayStored {
 
 interface MockState {
   gateway: GatewayStored;
+  gateways: GatewayStored[];
+  routes: GatewayRoutes;
   projects: Project[];
   settings: Record<string, string>;
   canvas: Record<string, CanvasRecord>;
@@ -201,10 +207,12 @@ const MOCK_PROVIDER: ProviderInfo = {
 
 function defaultGateway(): GatewayStored {
   return {
+    id: "tokon", displayName: "Tokon 中转站",
     baseUrl: "https://tokon.tech",
     textModelOpenai: "",
     textModelAnthropic: "",
     imageModel: "",
+    imageApi: "async",
     videoModel: "",
     videoResolution: "",
     videoApi: "auto",
@@ -214,6 +222,8 @@ function defaultGateway(): GatewayStored {
 function emptyState(): MockState {
   return {
     gateway: defaultGateway(),
+    gateways: [],
+    routes: { openai: "tokon", anthropic: "tokon", image: "tokon", video: "tokon" },
     projects: [],
     settings: {},
     canvas: {},
@@ -1078,13 +1088,14 @@ function resolveProviderAndModel(providerIdRaw?: string | null, modelRaw?: strin
   providerId: string;
   model: string;
 } {
-  const providerId = (providerIdRaw ?? "").trim() || "mock";
-  if (providerId === "tokon") {
-    const model = (modelRaw ?? "").trim() || state.gateway.videoModel;
-    if (!model) fail("请先填写生视频模型");
+  const providerId = providerIdRaw?.trim() || (findGateway(state.routes.video).videoModel ? state.routes.video : "mock");
+  if (providerId !== "mock") {
+    const provider = findGateway(providerId);
+    if (!mockKeys.has(providerId)) fail("请先在设置中填写 API Key");
+    const model = modelRaw?.trim() || provider.videoModel;
+    if (!model || model !== provider.videoModel) fail("请先为该供应商配置视频模型");
     return { providerId, model };
   }
-  if (providerId !== "mock") fail(`未知服务商：${providerId}`);
   const model = (modelRaw ?? "").trim() || "mock-video-v1";
   if (model !== "mock-video-v1") fail(`服务商 ${providerId} 不支持模型 ${model}`);
   return { providerId, model };
@@ -1102,6 +1113,7 @@ function newJobRecord(projectId: string, fields: {
   batchId: string;
   shotId: string | null;
   canvasNodeId: string | null;
+  referenceAssetId?: string | null;
   providerId: string;
   model: string;
   prompt: string;
@@ -1120,7 +1132,8 @@ function newJobRecord(projectId: string, fields: {
     model: fields.model,
     prompt: fields.prompt,
     negativePrompt: fields.negativePrompt,
-    params: { durationSeconds: fields.durationSeconds, aspectRatio: fields.aspectRatio },
+    params: { durationSeconds: fields.durationSeconds, aspectRatio: fields.aspectRatio,
+      ...(fields.referenceAssetId && { referenceAssetId: fields.referenceAssetId }) },
     status: "queued",
     progress: 0,
     remoteTaskId: null,
@@ -1163,6 +1176,7 @@ function submitBatch(projectId: string, input: BatchCreateInput): BatchDetail {
     negativePrompt: string;
     shotId: string | null;
     canvasNodeId: string | null;
+    referenceAssetId?: string | null;
     durationSeconds: number;
   }> = [];
   for (const line of lines as PromptLine[]) {
@@ -1183,6 +1197,7 @@ function submitBatch(projectId: string, input: BatchCreateInput): BatchDetail {
         negativePrompt: (line.negativePrompt ?? "").trim(),
         shotId: line.shotId || null,
         canvasNodeId: line.canvasNodeId || null,
+        referenceAssetId: line.referenceAssetId,
         durationSeconds: lineDuration,
       });
     }
@@ -1220,6 +1235,7 @@ function submitBatch(projectId: string, input: BatchCreateInput): BatchDetail {
         batchId,
         shotId: item.shotId,
         canvasNodeId: item.canvasNodeId,
+        referenceAssetId: item.referenceAssetId,
         providerId,
         model,
         prompt: item.prompt,
@@ -1268,7 +1284,7 @@ function submitBatchFromShots(projectId: string, input: ShotsBatchInput): BatchD
   }
   if (maxJobs != null) shots.splice(maxJobs);
 
-  let chosenModel = fallbackModel;
+  const chosenModel = fallbackModel;
   const prepared: Array<{ shot: Shot; prompt: string }> = [];
   for (const shot of shots) {
     const prompt = shot.prompt.trim() || shot.title.trim();
@@ -1277,7 +1293,7 @@ function submitBatchFromShots(projectId: string, input: ShotsBatchInput): BatchD
       fail(`镜头「${shot.title}」时长无效`);
     }
     validateAspectRatio(shot.aspectRatio);
-    if (chosenModel === fallbackModel && shot.model.trim()) chosenModel = shot.model.trim();
+    if (!input.model && shot.model.trim() && shot.model !== chosenModel) fail("镜头的模型与默认视频供应商不匹配，请重新选择");
     prepared.push({ shot, prompt });
   }
 
@@ -1307,7 +1323,7 @@ function submitBatchFromShots(projectId: string, input: ShotsBatchInput): BatchD
         shotId: shot.id,
         canvasNodeId: null,
         providerId,
-        model: shot.model.trim() || fallbackModel,
+        model: chosenModel,
         prompt,
         negativePrompt: shot.negativePrompt,
         durationSeconds: shot.durationSeconds,
@@ -1578,6 +1594,7 @@ function tick(): void {
         }
       } else if (job.status === "downloading" && (job._phaseAt ?? 0) <= now) {
         completeJob(projectId, job);
+        emitAssetsChanged(projectId);
         changed.add(projectId);
       } else if (job.status === "cancel_requested") {
         markJobCanceled(projectId, job);
@@ -1903,16 +1920,30 @@ async function exportTimeline(projectId: string, options: ExportOptions): Promis
 
 /* ------------------------------ Tokon 网关（浏览器 Mock） ------------------------------ */
 
-let mockGatewayKey = "";
+const mockKeys = new Map<string, string>();
 
 function maskGatewayKey(key: string): string {
   if (key.length <= 8) return "••••";
   return `${key.slice(0, 4)}••••${key.slice(-4)}`;
 }
 
-function gatewayPublic(): GatewayPublicConfig {
+function hasActiveJobs(id: string) {
+  return Object.values(state.jobs).some((jobs) => jobs.some((job) => job.providerId === id &&
+    !["succeeded", "failed", "canceled"].includes(job.status)));
+}
+
+function gateways() {
+  return [state.gateway, ...state.gateways];
+}
+
+function findGateway(id: string): GatewayStored {
+  return gateways().find((entry) => entry.id === id) ?? fail("未找到供应商，请重新选择");
+}
+
+function gatewayPublic(provider = state.gateway): GatewayPublicConfig {
+  const mockGatewayKey = mockKeys.get(provider.id) ?? "";
   return {
-    ...state.gateway,
+    ...provider,
     hasKey: mockGatewayKey.trim().length > 0,
     keyHint: mockGatewayKey.trim() ? maskGatewayKey(mockGatewayKey) : null,
   };
@@ -2045,31 +2076,59 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
     /* ---- gateway ---- */
     case "gateway_get_config":
       return gatewayPublic();
+    case "gateway_list":
+      return plain({ providers: gateways().map(gatewayPublic), routes: state.routes });
+    case "gateway_set_routes": {
+      const { openai, anthropic, image, video } = args.routes as GatewayRoutes;
+      for (const id of [openai, anthropic, image, video]) findGateway(id);
+      state.routes = { openai, anthropic, image, video };
+      persist();
+      return;
+    }
+    case "gateway_delete": {
+      const id = String(args.id);
+      if (id === "tokon" || Object.values(state.routes).includes(id)) fail("请先更换默认供应商");
+      if (hasActiveJobs(id)) fail("该供应商还有未完成的任务");
+      state.gateways = state.gateways.filter((provider) => provider.id !== id);
+      mockKeys.delete(id);
+      persist();
+      return;
+    }
     case "gateway_set_config": {
       const input = args.input as GatewayConfigInput;
+      const id = input.id ?? "tokon";
+      const current = id ? findGateway(id) : defaultGateway();
       const next: GatewayStored = {
-        baseUrl: normalizeMockBaseUrl(input.baseUrl ?? state.gateway.baseUrl),
-        textModelOpenai: (input.textModelOpenai ?? state.gateway.textModelOpenai).trim(),
-        textModelAnthropic: (input.textModelAnthropic ?? state.gateway.textModelAnthropic).trim(),
-        imageModel: (input.imageModel ?? state.gateway.imageModel).trim(),
-        videoModel: (input.videoModel ?? state.gateway.videoModel).trim(),
-        videoResolution: (input.videoResolution ?? state.gateway.videoResolution).trim().toLowerCase(),
-        videoApi: (input.videoApi ?? state.gateway.videoApi).trim().toLowerCase() || "auto",
+        id: id || newId(),
+        displayName: (input.displayName ?? current.displayName).trim(),
+        baseUrl: normalizeMockBaseUrl(input.baseUrl ?? current.baseUrl),
+        textModelOpenai: (input.textModelOpenai ?? current.textModelOpenai).trim(),
+        textModelAnthropic: (input.textModelAnthropic ?? current.textModelAnthropic).trim(),
+        imageApi: input.imageApi ?? current.imageApi,
+        imageModel: (input.imageModel ?? current.imageModel).trim(),
+        videoModel: (input.videoModel ?? current.videoModel).trim(),
+        videoResolution: (input.videoResolution ?? current.videoResolution).trim().toLowerCase(),
+        videoApi: (input.videoApi ?? current.videoApi).trim().toLowerCase() || "auto",
       };
-      if (!["auto", "seedance", "happywan"].includes(next.videoApi)) {
-        fail("videoApi 仅支持 auto / seedance / happywan");
+      if (!next.displayName) fail("请填写供应商名称");
+      if (gateways().some((entry) => entry.id !== id && entry.displayName.toLowerCase() === next.displayName.toLowerCase())) fail("供应商名称已存在");
+      if (!["auto", "seedance", "happywan"].includes(next.videoApi)) fail("视频接口无效");
+      const newKey = input.apiKey?.trim();
+      if (mockKeys.has(id) && current.baseUrl !== next.baseUrl && !newKey && !input.clearKey) {
+        fail("更改 Base URL 时请重新填写或清除 API Key");
       }
-      state.gateway = next;
-      if (input.clearKey) {
-        mockGatewayKey = "";
-      } else if (typeof input.apiKey === "string" && input.apiKey.trim()) {
-        mockGatewayKey = input.apiKey.trim();
+      if (id && hasActiveJobs(id) && (current.baseUrl !== next.baseUrl || newKey || input.clearKey)) {
+        fail("该供应商还有未完成的任务");
       }
+      if (input.clearKey) mockKeys.delete(id);
+      else if (newKey) mockKeys.set(next.id, newKey);
+      if (id) Object.assign(current, next);
+      else state.gateways.push(next);
       persist();
-      return gatewayPublic();
+      return gatewayPublic(next);
     }
     case "gateway_fetch_models": {
-      if (!mockGatewayKey.trim()) fail("请先在设置中填写 API Key");
+      if (!mockKeys.has(String(args.providerId ?? "tokon"))) fail("请先在设置中填写 API Key");
       const list: GatewayModelOption[] = [
         { id: "gpt-5.4-mini", kind: "text-openai" },
         { id: "claude-sonnet-4-5", kind: "text-anthropic" },
@@ -2079,12 +2138,13 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
       return list;
     }
     case "gateway_test_text": {
-      if (!mockGatewayKey.trim()) fail("请先在设置中填写 API Key");
-      const protocol = String(args.protocol ?? "openai");
+      const protocol = args.protocol === "anthropic" ? "anthropic" : "openai";
+      const provider = findGateway(String(args.providerId ?? state.routes[protocol]));
+      if (!mockKeys.has(provider.id)) fail("请先在设置中填写 API Key");
       const prompt = String(args.prompt ?? "用一句话介绍你自己");
       const model =
         String(args.model ?? "").trim() ||
-        (protocol === "anthropic" ? state.gateway.textModelAnthropic : state.gateway.textModelOpenai);
+        (protocol === "anthropic" ? provider.textModelAnthropic : provider.textModelOpenai);
       if (!model) fail(protocol === "anthropic" ? "请先填写 Anthropic 文本模型" : "请先填写 OpenAI 文本模型");
       const result: GatewayTextResult = {
         protocol,
@@ -2095,11 +2155,12 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
       return result;
     }
     case "gateway_generate_image": {
-      if (!mockGatewayKey.trim()) fail("请先在设置中填写 API Key");
+      const provider = findGateway(String(args.providerId ?? state.routes.image));
+      if (!mockKeys.has(provider.id)) fail("请先在设置中填写 API Key");
       const projectId = String(args.projectId);
       requireProject(projectId);
       const input = args.input as { model?: string | null; prompt: string };
-      const model = (input.model ?? "").trim() || state.gateway.imageModel;
+      const model = (input.model ?? "").trim() || provider.imageModel;
       if (!model) fail("请先填写生图模型");
       const prompt = (input.prompt ?? "").trim();
       if (!prompt) fail("生图提示词不能为空");
@@ -2362,8 +2423,15 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
       return exportShots(String(args.projectId), String(args.format));
 
     /* ---- batch / jobs ---- */
-    case "providers_list":
-      return plain([MOCK_PROVIDER]);
+    case "providers_list": {
+      const configured = gateways().filter((entry) => entry.videoModel).map((entry) => ({
+        ...MOCK_PROVIDER, id: entry.id, displayName: entry.displayName,
+        models: [{ ...MOCK_PROVIDER.models[0], label: entry.videoModel, id: entry.videoModel,
+          supportsImageToVideo: entry.videoApi !== "happywan" && !(entry.videoApi === "auto" && entry.videoModel.toLowerCase().startsWith("happywan")) }],
+      }));
+      const providers = [MOCK_PROVIDER, ...configured];
+      return plain(providers.sort((a, b) => Number(b.id === state.routes.video) - Number(a.id === state.routes.video)));
+    }
     case "batches_list": {
       const projectId = String(args.projectId);
       requireProject(projectId);
@@ -2540,6 +2608,10 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
       if (timelineRefs > 0) {
         fail(`该素材正在时间线中被 ${timelineRefs} 个片段使用，请先从时间线移除后再删除`);
       }
+      if (jobsOf(projectId).some((job) => job.params.referenceAssetId === asset.id &&
+        ["queued", "submitting", "running", "downloading", "cancel_requested"].includes(job.status))) {
+        fail("该图片正作为视频任务的首帧，请等待任务完成或取消后再删除");
+      }
       const nodeRefs = (state.canvases[projectId] ?? [])
         .map((id) => state.canvas[id])
         .filter((record): record is CanvasRecord => Boolean(record))
@@ -2601,7 +2673,7 @@ if (typeof window !== "undefined") {
 export function resetBrowserMock(): void {
   for (const list of Object.values(state.assets)) list.forEach(releasePreview);
   state = emptyState();
-  mockGatewayKey = "";
+  mockKeys.clear();
   try {
     localStorage.removeItem(STORAGE_KEY);
   } catch {

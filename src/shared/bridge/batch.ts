@@ -14,6 +14,7 @@ export interface PromptLine {
   durationSeconds?: number | null;
   /** 来自画布 videoGen 节点时传入，生成结果会回填到该节点。 */
   canvasNodeId?: string | null;
+  referenceAssetId?: string | null;
 }
 
 export interface BatchCreateInput {

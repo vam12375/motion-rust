@@ -386,6 +386,19 @@ pub fn delete(conn: &Connection, id: &str) -> AppResult<()> {
     let row = repository::get(conn, id)?;
     let root = project_root(conn, &row.project_id)?;
 
+    // 即使用户已移除画布节点，队列中的首帧仍须留到任务结束，以便派发与自动重试。
+    let pending_reference: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM generation_jobs WHERE project_id = ?1
+         AND status IN ('queued', 'submitting', 'running', 'downloading', 'cancel_requested')
+         AND json_valid(params) AND json_extract(params, '$.referenceAssetId') = ?2)",
+        params![row.project_id, id],
+        |row| row.get(0),
+    )?;
+    if pending_reference {
+        return Err(AppError::Validation(
+            "该图片正作为视频任务的首帧，请等待任务完成或取消后再删除".into(),
+        ));
+    }
     let timeline_refs: i64 = conn.query_row(
         "SELECT COUNT(*) FROM timeline_clips WHERE project_id = ?1 AND asset_id = ?2",
         params![row.project_id, id],

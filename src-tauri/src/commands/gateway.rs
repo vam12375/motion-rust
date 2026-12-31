@@ -4,17 +4,36 @@ use crate::AppState;
 use crate::assets::model::Asset;
 use crate::assets::service as assets_service;
 use crate::error::{AppError, AppResult};
+use crate::providers::catalog::{self, GatewayList, GatewayRoutes};
 use crate::providers::gateway::{
     self, GatewayConfigInput, GatewayPublicConfig, ImageGenInput, ModelOption, TextResult,
 };
 use crate::util::{new_id, project_root};
 
 #[tauri::command]
-pub async fn gateway_get_config(state: State<'_, AppState>) -> AppResult<GatewayPublicConfig> {
+pub fn gateway_list() -> GatewayList {
+    catalog::list()
+}
+
+#[tauri::command]
+pub async fn gateway_set_routes(
+    state: State<'_, AppState>,
+    routes: GatewayRoutes,
+) -> AppResult<()> {
     state
         .db
-        .call(|conn| gateway::get_public_config(conn))
+        .call(move |conn| catalog::set_routes(conn, routes))
         .await
+}
+
+#[tauri::command]
+pub async fn gateway_delete(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    state.db.call(move |conn| catalog::delete(conn, &id)).await
+}
+
+#[tauri::command]
+pub fn gateway_get_config() -> AppResult<GatewayPublicConfig> {
+    Ok(catalog::select(Some(gateway::PROVIDER_ID), |routes| &routes.openai)?.public())
 }
 
 #[tauri::command]
@@ -24,51 +43,53 @@ pub async fn gateway_set_config(
 ) -> AppResult<GatewayPublicConfig> {
     state
         .db
-        .call(move |conn| gateway::update_config(conn, input))
+        .call(move |conn| catalog::update_config(conn, input))
         .await
 }
 
 #[tauri::command]
-pub async fn gateway_fetch_models() -> AppResult<Vec<ModelOption>> {
-    let runtime = gateway::runtime();
-    let key = runtime.api_key.unwrap_or_default();
-    gateway::fetch_models(&runtime.config, &key).await
+pub async fn gateway_fetch_models(provider_id: Option<String>) -> AppResult<Vec<ModelOption>> {
+    let runtime = catalog::select(provider_id.as_deref(), |routes| &routes.openai)?;
+    gateway::fetch_models(&runtime.config, runtime.key()?).await
 }
 
 #[tauri::command]
 pub async fn gateway_test_text(
+    provider_id: Option<String>,
     protocol: String,
     model: Option<String>,
     prompt: Option<String>,
 ) -> AppResult<TextResult> {
-    let runtime = gateway::runtime();
-    let key = runtime
-        .api_key
-        .filter(|key| !key.trim().is_empty())
-        .ok_or_else(|| AppError::Validation("请先在设置中填写 API Key".into()))?;
+    let runtime = catalog::select(provider_id.as_deref(), |routes| {
+        if protocol == "anthropic" {
+            &routes.anthropic
+        } else {
+            &routes.openai
+        }
+    })?;
+    let key = runtime.key()?;
     let model = model.unwrap_or_default();
     let prompt = prompt.unwrap_or_else(|| "用一句话介绍你自己".to_string());
     match protocol.as_str() {
-        "openai" => gateway::chat_openai(&runtime.config, &key, &model, &prompt).await,
-        "anthropic" => gateway::chat_anthropic(&runtime.config, &key, &model, &prompt).await,
+        "openai" => gateway::chat_openai(&runtime.config, key, &model, &prompt).await,
+        "anthropic" => gateway::chat_anthropic(&runtime.config, key, &model, &prompt).await,
         other => Err(AppError::Validation(format!(
             "不支持的文本接口协议：{other}"
         ))),
     }
 }
 
-/// 调用真实生图模型：提交异步任务 → 轮询 → 下载 → 写入项目并登记到素材库。
+/// 调用生图模型，接收同步结果或轮询异步任务，写入项目并登记到素材库。
 #[tauri::command]
 pub async fn gateway_generate_image(
     state: State<'_, AppState>,
     project_id: String,
+    provider_id: Option<String>,
+    request_id: Option<String>,
     input: ImageGenInput,
 ) -> AppResult<Vec<Asset>> {
-    let runtime = gateway::runtime();
-    let key = runtime
-        .api_key
-        .filter(|key| !key.trim().is_empty())
-        .ok_or_else(|| AppError::Validation("请先在设置中填写 API Key".into()))?;
+    let runtime = catalog::select(provider_id.as_deref(), |routes| &routes.image)?;
+    let key = runtime.key()?;
 
     let root = state
         .db
@@ -80,21 +101,23 @@ pub async fn gateway_generate_image(
 
     let emit = state.emit.clone();
     let on_progress = move |progress: gateway::ImageProgress| {
-        let payload = serde_json::to_value(progress).unwrap_or(serde_json::Value::Null);
-        emit("gateway-image-progress", payload);
+        if let Ok(mut payload) = serde_json::to_value(progress) {
+            payload["requestId"] = serde_json::json!(request_id);
+            emit("gateway-image-progress", payload);
+        }
     };
     let progress_sink: &(dyn Fn(gateway::ImageProgress) + Send + Sync) = &on_progress;
-    let output = gateway::generate_image(&runtime.config, &key, &input, Some(progress_sink)).await?;
+    let output = gateway::generate_image(&runtime.config, key, &input, Some(progress_sink)).await?;
     if output.images.is_empty() {
-        return Err(AppError::Validation("生图任务已完成，但没有返回图片".into()));
+        return Err(AppError::Validation(
+            "生图任务已完成，但没有返回图片".into(),
+        ));
     }
 
-    if let Ok(payload) = serde_json::to_value(gateway::ImageProgress::new(
+    on_progress(gateway::ImageProgress::new(
         "saving",
         format!("正在保存 {} 张图片到素材库…", output.images.len()),
-    )) {
-        (state.emit)("gateway-image-progress", payload);
-    }
+    ));
 
     let task_ref = output.task_id.clone().unwrap_or_else(new_id);
     let safe_task: String = task_ref
@@ -108,10 +131,12 @@ pub async fn gateway_generate_image(
         safe_task
     };
 
+    // 远端任务号只在对应供应商内唯一，使用独立本地文件名，避免覆盖其他结果。
+    let generation_id = new_id();
     let mut relative_paths = Vec::with_capacity(output.images.len());
     for (index, image) in output.images.iter().enumerate() {
         let ext = gateway::image_extension(image);
-        let relative = format!("assets/generated/image-{safe_task}-{index}.{ext}");
+        let relative = format!("assets/generated/image-{generation_id}-{index}.{ext}");
         let absolute = root.join(&relative);
         if let Some(parent) = absolute.parent() {
             std::fs::create_dir_all(parent)?;

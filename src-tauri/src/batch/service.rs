@@ -30,10 +30,9 @@ fn resolve_provider_and_model(
     provider_id: Option<&str>,
     model: Option<&str>,
 ) -> AppResult<(String, String, crate::providers::ModelCapability)> {
-    let (default_provider, default_model) = registry::default_provider_and_model();
+    let (default_provider, _) = registry::default_provider_and_model();
     let provider_id = provider_id
         .map(str::trim)
-        .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or(default_provider);
     if provider_id.is_empty() {
@@ -48,17 +47,18 @@ fn resolve_provider_and_model(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or(default_model);
+        .or_else(|| info.models.first().map(|entry| entry.id.clone()))
+        .unwrap_or_default();
     if model_id.is_empty() {
         return Err(AppError::Validation(format!(
-            "服务商 {provider_id} 尚未配置模型，请先到设置页选择{provider_id}模型"
+            "服务商「{}」尚未配置视频模型，请先到设置页配置", info.display_name
         )));
     }
     let capability = info
         .models
         .into_iter()
         .find(|item| item.id == model_id)
-        .ok_or_else(|| AppError::Validation(format!("服务商 {provider_id} 不支持模型 {model_id}")))?;
+        .ok_or_else(|| AppError::Validation(format!("服务商「{}」不支持模型 {model_id}", info.display_name)))?;
     Ok((provider_id, model_id, capability))
 }
 
@@ -77,6 +77,7 @@ fn estimate_batch_cost(
         .map(|(prompt, negative, duration, ratio)| {
             let request = GenerationRequest {
                 job_id: String::new(),
+                reference_image: None,
                 project_id: project_id.to_string(),
                 project_root: root.to_path_buf(),
                 provider_id: provider_id.to_string(),
@@ -189,6 +190,7 @@ pub fn create(conn: &mut Connection, project_id: &str, input: BatchCreateInput) 
         negative_prompt: String,
         shot_id: Option<String>,
         canvas_node_id: Option<String>,
+        reference_asset_id: Option<String>,
         duration_seconds: f64,
         aspect_ratio: String,
     }
@@ -211,12 +213,19 @@ pub fn create(conn: &mut Connection, project_id: &str, input: BatchCreateInput) 
             return Err(AppError::Validation("时长需在 1–60 秒之间".into()));
         }
         let canvas_node_id = line.canvas_node_id.clone().filter(|s| !s.is_empty());
+        if let Some(id) = line.reference_asset_id.as_deref() {
+            if !capability.supports_image_to_video {
+                return Err(AppError::Validation(format!("模型 {model} 当前接口不支持首帧图片，请切换到 Seedance 兼容接口")));
+            }
+            crate::providers::reference::resolve(conn, project_id, &root, id)?;
+        }
         for _ in 0..line.copies {
             expanded.push(ExpandedJob {
                 prompt: prompt.clone(),
                 negative_prompt: line.negative_prompt.trim().to_string(),
                 shot_id: line.shot_id.clone().filter(|s| !s.is_empty()),
                 canvas_node_id: canvas_node_id.clone(),
+                reference_asset_id: line.reference_asset_id.clone(),
                 duration_seconds: duration,
                 aspect_ratio: input.params.aspect_ratio.clone(),
             });
@@ -249,6 +258,13 @@ pub fn create(conn: &mut Connection, project_id: &str, input: BatchCreateInput) 
 
     let mut new_jobs = Vec::with_capacity(expanded.len());
     for item in &expanded {
+        let mut params = serde_json::json!({
+            "durationSeconds": item.duration_seconds,
+            "aspectRatio": item.aspect_ratio,
+        });
+        if let Some(id) = &item.reference_asset_id {
+            params["referenceAssetId"] = serde_json::Value::String(id.clone());
+        }
         new_jobs.push(NewJob {
             id: new_id(),
             project_id: project_id.to_string(),
@@ -259,10 +275,7 @@ pub fn create(conn: &mut Connection, project_id: &str, input: BatchCreateInput) 
             model: model.clone(),
             prompt: item.prompt.clone(),
             negative_prompt: item.negative_prompt.clone(),
-            params: serde_json::json!({
-                "durationSeconds": item.duration_seconds,
-                "aspectRatio": item.aspect_ratio,
-            }),
+            params,
         });
     }
 
@@ -345,7 +358,7 @@ pub fn create_from_shots(
     let mut new_jobs = Vec::with_capacity(shots.len());
     let mut prompts_for_cost = Vec::with_capacity(shots.len());
     let mut shot_ids = Vec::with_capacity(shots.len());
-    let mut chosen_model = fallback_model.clone();
+    let chosen_model = fallback_model;
 
     for shot in &shots {
         let prompt = if shot.prompt.trim().is_empty() {
@@ -376,8 +389,10 @@ pub fn create_from_shots(
                 shot.aspect_ratio
             )));
         }
-        if chosen_model == fallback_model && !shot.model.trim().is_empty() {
-            chosen_model = shot.model.clone();
+        if input.model.as_deref().is_none_or(|model| model.trim().is_empty())
+            && !shot.model.trim().is_empty() && shot.model != chosen_model
+        {
+            return Err(AppError::Validation(format!("镜头「{}」的模型 {} 与所选供应商不匹配，请重新选择视频模型", shot.title, shot.model)));
         }
         prompts_for_cost.push((
             prompt.clone(),
@@ -393,7 +408,7 @@ pub fn create_from_shots(
             shot_id: Some(shot.id.clone()),
             canvas_node_id: None,
             provider_id: provider_id.clone(),
-            model: shot.model.clone(),
+            model: chosen_model.clone(),
             prompt,
             negative_prompt: shot.negative_prompt.clone(),
             params: serde_json::json!({
@@ -508,6 +523,7 @@ mod tests {
                     negative_prompt: String::new(),
                     duration_seconds: None,
                     canvas_node_id: None,
+                    reference_asset_id: None,
                 },
                 PromptLine {
                     prompt: "雨后车站".into(),
@@ -516,6 +532,7 @@ mod tests {
                     negative_prompt: "模糊".into(),
                     duration_seconds: Some(3.0),
                     canvas_node_id: None,
+                    reference_asset_id: None,
                 },
             ],
             params: BatchParams::default(),

@@ -97,6 +97,9 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         commands::canvas::canvas_apply_patch,
         commands::canvas::canvas_bulk_insert,
         commands::canvas::canvas_stress_seed,
+        commands::gateway::gateway_list,
+        commands::gateway::gateway_set_routes,
+        commands::gateway::gateway_delete,
         commands::gateway::gateway_get_config,
         commands::gateway::gateway_set_config,
         commands::gateway::gateway_fetch_models,
@@ -157,7 +160,7 @@ pub fn run() {
             // 启动恢复：上次退出时仍处于提交中的任务无法确认远端状态，标记为 unknown 避免重复提交。
             db.with_conn(|conn| crate::queue::repository::recover_interrupted(conn))?;
             db.with_conn(|conn| crate::timeline::repository::recover_interrupted_exports(conn))?;
-            db.with_conn(|conn| crate::providers::gateway::reload_runtime(conn))?;
+            db.with_conn(|conn| crate::providers::catalog::reload_runtime(conn))?;
 
             let handle = app.handle().clone();
             let emit: EventEmitter = Arc::new(move |event, payload| {
