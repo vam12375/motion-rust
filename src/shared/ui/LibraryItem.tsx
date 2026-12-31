@@ -13,10 +13,11 @@ interface ItemProps {
   onEdit: () => void;
   onDelete: () => void;
   canDelete?: boolean;
+  extraAction?: ReactNode;
 }
 
 /** 主按钮和管理按钮互为兄弟元素，避免键盘触发编辑时误打开项目。 */
-export function LibraryItem({ view, name, kind, preview, meta, badge, onOpen, onEdit, onDelete, canDelete = true }: ItemProps) {
+export function LibraryItem({ view, name, kind, preview, meta, badge, onOpen, onEdit, onDelete, extraAction, canDelete = true }: ItemProps) {
   const list = view === "list";
   const edit = kind === "项目" ? "编辑项目" : `重命名画布 ${name}`;
   const remove = kind === "项目" ? "删除项目" : `删除画布 ${name}`;
@@ -40,6 +41,7 @@ export function LibraryItem({ view, name, kind, preview, meta, badge, onOpen, on
           </p>
         </div>
         <div className="relative flex shrink-0">
+          {extraAction}
           <button type="button" className="icon-button" aria-label={edit} title={edit} onClick={onEdit}>
             <PencilIcon className="size-3.5" />
           </button>

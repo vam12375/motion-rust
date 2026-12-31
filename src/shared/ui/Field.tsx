@@ -16,7 +16,7 @@ export function FieldLabel({
   );
 }
 
-/** 统一表单字段：标签 + 8px 间距的控件区域 + 可选说明。 */
+/** 统一表单字段：标签 + 6px 间距的控件区域 + 可选说明。 */
 export function Field({
   label,
   hint,
@@ -31,9 +31,9 @@ export function Field({
   children: ReactNode;
 }) {
   return (
-    <label className={`block ${className}`}>
+    <label className={`block min-w-0 ${className}`}>
       <FieldLabel hint={hint}>{label}</FieldLabel>
-      <div className="mt-2">{children}</div>
+      <div className="mt-1.5">{children}</div>
       {description ? <p className="field-hint mt-1.5">{description}</p> : null}
     </label>
   );
