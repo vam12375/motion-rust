@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAppStore } from "../../app/store";
+import { usePageCommands } from "../../app/pageCommands";
 import { batchApi } from "../../shared/bridge/batch";
 import { jobsApi, type ProviderInfo } from "../../shared/bridge/jobs";
 import { storyboardApi, type Scene, type Shot, type Storyboard } from "../../shared/bridge/storyboard";
@@ -56,6 +57,10 @@ export function StoryboardPage() {
   } | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const videoModels = providers.flatMap((provider) => provider.models.map((model) => ({
+    value: provider.id + "::" + model.id, label: provider.displayName + " · " + model.label, providerId: provider.id, model: model.id,
+  })));
+  const [batchModel, setBatchModel] = useState("");
   const [batchName, setBatchName] = useState("");
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchSubmitting, setBatchSubmitting] = useState(false);
@@ -160,7 +165,10 @@ export function StoryboardPage() {
     }
     setBatchSubmitting(true);
     try {
+      const choice = videoModels.find((option) => option.value === batchModel);
       await batchApi.createFromShots(projectId, {
+        providerId: choice?.providerId,
+        model: choice?.model,
         name,
         shotIds: Array.from(selected),
       });
@@ -220,6 +228,12 @@ export function StoryboardPage() {
   );
   const createShot = (sceneId: string | null = null) => setShotDialog({ mode: "create", sceneId });
   const empty = board.scenes.length === 0 && board.shots.length === 0;
+  usePageCommands([
+    { label: "新建镜头", Icon: ClapperIcon, run: () => createShot(sceneFilter && sceneFilter !== "ungrouped" ? sceneFilter : null) },
+    { label: "新建场景", Icon: PlusIcon, run: () => setSceneDialog({ mode: "create" }) },
+    { label: "导入镜头表", Icon: UploadIcon, run: () => setImportOpen(true) },
+    { label: "导出镜头表", Icon: DownloadIcon, disabled: !board.shots.length, run: () => setExportOpen(true) },
+  ]);
 
   return (
     <div className="mx-auto max-w-[1600px] px-5 py-6 xl:px-7">
@@ -327,6 +341,7 @@ export function StoryboardPage() {
                     variant="primary"
                     size="sm"
                     onClick={() => {
+                      setBatchModel("");
                       setBatchName((project?.name ?? "项目").slice(0, 113) + " · 分镜批次");
                       setBatchError(null);
                       setBatchOpen(true);
@@ -493,7 +508,7 @@ export function StoryboardPage() {
       <Dialog
         open={batchOpen}
         title="创建生成批次"
-        description="每个镜头将按各自的模型、时长和画幅生成一个视频。"
+        description="每个镜头按自己的时长和画幅生成一个视频。"
         onClose={() => {
           if (!batchSubmitting) setBatchOpen(false);
         }}
@@ -527,6 +542,11 @@ export function StoryboardPage() {
             onChange={(event) => setBatchName(event.target.value)}
             placeholder="例如：第一幕生成批次"
           />
+        </Field>
+        <Field label="视频供应商与模型" className="mt-4">
+          <Select aria-label="视频供应商与模型" value={batchModel} onChange={setBatchModel} options={[
+            { value: "", label: "默认供应商 · 保留各镜头模型" }, ...videoModels,
+          ]} />
         </Field>
         <p className="mt-3 text-xs leading-5 text-fg-muted">
           调用模型可能产生费用。任务完成后，视频会自动加入素材库。

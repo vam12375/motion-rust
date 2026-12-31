@@ -132,7 +132,7 @@ export function ShotDialog({
   onClose: () => void;
   onSubmit: (input: ShotInput) => Promise<boolean>;
 }) {
-  const models = allModels(providers);
+  const models = allModels(providers).filter((item, index, list) => list.findIndex((entry) => entry.model.id === item.model.id) === index);
   const defaultModel = models[0]?.model.id ?? "";
   const [sceneId, setSceneId] = useState("");
   const [title, setTitle] = useState("");
