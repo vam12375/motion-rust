@@ -4,7 +4,7 @@ import { convertFileSrc } from "../../shared/bridge/runtime";
 import { useAssetThumbnail } from "../../shared/ui/AssetThumbnail";
 import { MusicIcon, VideoIcon } from "../../shared/ui/icons";
 
-/** WebView 不支持当前编码时仍显示封面。浏览器预览模式只有缩略图。 */
+/** WebView 不支持当前编码或只有模拟数据时仍显示封面。 */
 export function MediaPreview({
   asset,
   videoRef,

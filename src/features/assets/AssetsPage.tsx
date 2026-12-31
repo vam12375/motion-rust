@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { browserMockEnabled, listenFileDrop } from "../../shared/bridge/runtime";
 import { useAppStore } from "../../app/store";
+import { usePageCommands } from "../../app/pageCommands";
 import {
   assetsApi,
   onAssetsChanged,
@@ -14,11 +15,16 @@ import { Button } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
 import { SearchInput, ViewSwitch } from "../../shared/ui/LibraryControls";
 import { createMediaClip } from "../timeline/clips";
+import { CompareDialog, ExportAssetsDialog, GroupDialog, Star } from "./AssetActions";
+import { Select } from "../../shared/ui/Select";
 import { MediaPreview } from "./MediaPreview";
 import { Field } from "../../shared/ui/Field";
 import {
   AssetsIcon,
   ImageIcon,
+  DownloadIcon,
+  FolderIcon,
+  LayersIcon,
   CheckIcon,
   XIcon,
   SearchIcon,
@@ -216,6 +222,10 @@ export function AssetsPage() {
   const [kindFilter, setKindFilter] = useState<KindFilter>("all");
   const [view, setView] = useState<"grid" | "list">("grid");
   const [query, setQuery] = useState("");
+  const [groupFilter, setGroup] = useState<string | null>(null);
+  const [favorites, setFavorites] = useState(false);
+  const [selected, setSelected] = useState(() => new Set<string>());
+  const [action, setAction] = useState<"group" | "export" | "compare" | null>(null);
   const [importing, setImporting] = useState(false);
   const [preview, setPreview] = useState<Asset | null>(null);
   const [editing, setEditing] = useState<Asset | null>(null);
@@ -261,6 +271,9 @@ export function AssetsPage() {
       const imported = await assetsApi.import(projectId, paths);
       setQuery("");
       setKindFilter("all");
+      setGroup(null);
+      setFavorites(false);
+      setSelected(new Set());
       setNotice(`已导入 ${imported.length} 个素材`);
       await reload();
     } catch (err) {
@@ -270,7 +283,10 @@ export function AssetsPage() {
     }
   }, [projectId, reload]);
 
-  const canDrop = !importing && !editing && !deleting && !preview;
+  const canDrop = !action && !importing && !editing && !deleting && !preview;
+  usePageCommands([
+    { label: "导入素材", Icon: UploadIcon, disabled: !canDrop, run: () => void importFiles() },
+  ]);
   useEffect(() => {
     if (!canDrop || browserMockEnabled()) return;
     let disposed = false;
@@ -302,7 +318,7 @@ export function AssetsPage() {
   };
 
   const addToTimeline = async (asset: Asset) => {
-    if (asset.kind !== "video" && asset.kind !== "audio") return;
+    if (!["video", "audio", "image"].includes(asset.kind)) return;
     setError(null);
     setNotice(null);
     setTimelineBusy(asset.id);
@@ -323,17 +339,56 @@ export function AssetsPage() {
     }
   };
 
+  const groups = useMemo(() => [...new Set(assets.map((asset) => asset.groupName || "").filter(Boolean))]
+    .sort((a, b) => a.localeCompare(b, "zh")), [assets]);
+  // 删除或移走分组的最后一项后，回到全部分组。
+  const group = groupFilter && !groups.includes(groupFilter) ? null : groupFilter;
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
     return assets.filter((asset) => {
       if (kindFilter !== "all" && asset.kind !== kindFilter) return false;
+      if (favorites && !asset.favorite) return false;
+      if (group !== null && (asset.groupName || "") !== group) return false;
       if (!q) return true;
       return (
         asset.name.toLowerCase().includes(q) ||
         asset.tags.some((tag) => tag.toLowerCase().includes(q))
       );
     });
-  }, [assets, kindFilter, query]);
+  }, [assets, kindFilter, query, group, favorites]);
+
+  const checked = visible.filter((asset) => selected.has(asset.id));
+  const allSelected = visible.length > 0 && checked.length === visible.length;
+  const canCompare = checked.length === 2 && checked.every((a) => ["image", "video", "audio"].includes(a.kind));
+  const allStarred = checked.every((a) => a.favorite);
+
+  async function favorite(rows: Asset[], active: boolean) {
+    setError(null);
+    setNotice(null);
+    try {
+      await assetsApi.organize(projectId, rows.map((a) => a.id), { favorite: active });
+      if (favorites && !active) setSelected(new Set());
+      await reload();
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  async function moveGroup(name: string) {
+    await assetsApi.organize(projectId, checked.map((a) => a.id), { groupName: name });
+    setNotice(name ? "已将 " + checked.length + " 个素材移入「" + name + "」" : "已将选中素材移出分组");
+    if (group !== null) setGroup(name);
+    setSelected(new Set());
+    await reload();
+  }
+
+  function resetFilters() {
+    setFavorites(false);
+    setGroup(null);
+    setSelected(new Set());
+    setKindFilter("all");
+    setQuery("");
+  }
 
   const list = view === "list";
   const empty = assets.length === 0;
@@ -362,7 +417,7 @@ export function AssetsPage() {
                 key={item.key}
                 type="button"
                 aria-pressed={active}
-                onClick={() => setKindFilter(item.key)}
+                onClick={() => { setSelected(new Set()); setKindFilter(item.key); }}
                 className={`flex h-8 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-[13px] font-medium transition-colors xl:px-3 ${
                   active
                     ? "bg-accent/10 text-accent"
@@ -380,7 +435,7 @@ export function AssetsPage() {
             aria-label="搜索素材"
             placeholder="搜索名称或标签"
             value={query}
-            onChange={setQuery}
+            onChange={(next) => { setSelected(new Set()); setQuery(next); }}
             className="w-40 xl:w-50"
           />
           <ViewSwitch value={view} onChange={setView} />
@@ -393,6 +448,41 @@ export function AssetsPage() {
           </Button>
         </div>
       </div>
+
+      {!empty && (
+        <div className="sticky top-0 z-10 -my-2 flex min-h-11 flex-wrap items-center gap-x-3 gap-y-2 border-b border-line bg-base py-2">
+          <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-fg-muted">
+            <input type="checkbox" className="size-4 cursor-pointer accent-accent" checked={allSelected}
+              ref={(element) => { if (element) element.indeterminate = checked.length > 0 && !allSelected; }}
+              onChange={() => setSelected(new Set(allSelected ? [] : visible.map((a) => a.id)))}
+              disabled={!visible.length} aria-label="全选可见素材" />
+            {checked.length ? "已选 " + checked.length : "全选"}
+          </label>
+          <span className="h-4 w-px bg-line-strong" />
+          {checked.length ? <>
+            <Button size="sm" onClick={() => setAction("group")}><FolderIcon className="size-4" />设置分组</Button>
+            <Button size="sm" onClick={() => void favorite(checked, !allStarred)}><Star active={allStarred} />{allStarred ? "取消收藏" : "收藏选中"}</Button>
+            <Button size="sm" disabled={!canCompare} title="选择两个图片、视频或音频素材进行对比" onClick={() => setAction("compare")}>
+              <LayersIcon className="size-4" />版本对比
+            </Button>
+            <Button size="sm" onClick={() => setAction("export")}><DownloadIcon className="size-4" />批量导出</Button>
+            <Button size="sm" variant="ghost" className="ml-auto" onClick={() => setSelected(new Set())}>取消选择</Button>
+          </> : <>
+            <div className="w-40">
+              <Select size="sm" aria-label="筛选分组" value={group === null ? "all" : "group:" + group}
+                onChange={(next) => { setSelected(new Set()); setGroup(next === "all" ? null : next.slice(6)); }}
+                options={[
+                  { label: "全部分组", value: "all" },
+                  { label: "未分组", value: "group:" },
+                  ...groups.map((name) => ({ label: name, value: "group:" + name })),
+                ]} />
+            </div>
+            <Button size="sm" variant={favorites ? "primary" : "ghost"} aria-pressed={favorites}
+              onClick={() => { setSelected(new Set()); setFavorites(!favorites); }}><Star active={favorites} />仅看收藏</Button>
+            <span className="ml-auto text-xs text-fg-subtle">勾选素材可分组、对比或批量导出</span>
+          </>}
+        </div>
+      )}
 
       {error || notice ? (
         <div
@@ -430,7 +520,7 @@ export function AssetsPage() {
               <PlusIcon className="size-4" />选择本地文件
             </Button>
           ) : (
-            <Button className="mt-5" onClick={() => { setKindFilter("all"); setQuery(""); }}>
+            <Button className="mt-5" onClick={resetFilters}>
               清除筛选
             </Button>
           )}
@@ -443,14 +533,27 @@ export function AssetsPage() {
           {visible.map((asset) => {
             const Icon = kindIcon(asset.kind);
             const playable = asset.kind === "video" || asset.kind === "audio";
+            const selectedAsset = selected.has(asset.id);
             const PreviewIcon = playable ? PlayIcon : SearchIcon;
             return (
               <article
                 key={asset.id}
-                className={`flex min-w-0 transition-colors ${list
-                  ? "items-center gap-4 px-4 py-3 hover:bg-base/70"
+                className={`relative flex min-w-0 transition-colors ${selectedAsset ? (list ? "bg-accent/5" : "ring-2 ring-accent") : ""} ${list
+                  ? "items-center gap-4 px-4 py-3 hover:bg-accent/5"
                   : "flex-col overflow-hidden rounded-xl border border-line bg-panel hover:border-line-strong"}`}
               >
+                <div className={list ? "flex items-center gap-2" : "absolute top-2 right-2 z-[1] flex items-center gap-0.5 rounded-lg bg-panel/95 px-1.5 shadow-xs"}>
+                  <input type="checkbox" className="size-4 cursor-pointer accent-accent" checked={selectedAsset}
+                    aria-label={"选择 " + asset.name} onChange={() => {
+                      const next = new Set(selected);
+                      if (selectedAsset) next.delete(asset.id);
+                      else next.add(asset.id);
+                      setSelected(next);
+                    }} />
+                  <button type="button" aria-label={"收藏 " + asset.name} title={asset.favorite ? "取消收藏" : "收藏"}
+                    aria-pressed={!!asset.favorite} className="icon-button aria-pressed:text-accent"
+                    onClick={() => void favorite([asset], !asset.favorite)}><Star active={asset.favorite} /></button>
+                </div>
                 <button
                   type="button"
                   onClick={() => setPreview(asset)}
@@ -486,6 +589,11 @@ export function AssetsPage() {
                     {mediaDetails(asset)}
                     {list && asset.mediaInfo.duration > 0 && ` · ${formatDuration(asset.mediaInfo.duration)}`}
                   </p>
+                  {asset.groupName && <button type="button" title={asset.groupName}
+                    className="mt-1.5 flex max-w-full cursor-pointer items-center gap-1.5 text-xs text-fg-muted hover:text-accent"
+                    onClick={() => { setSelected(new Set()); setGroup(asset.groupName!); }}>
+                    <FolderIcon className="size-3.5 shrink-0" /><span className="truncate">{asset.groupName}</span>
+                  </button>}
                   {asset.tags.length > 0 && (
                     <div className="mt-2 flex gap-1.5 overflow-hidden">
                       {asset.tags.slice(0, 3).map((tag, index) => (
@@ -493,7 +601,7 @@ export function AssetsPage() {
                           key={index}
                           type="button"
                           title={tag}
-                          onClick={() => setQuery(tag)}
+                          onClick={() => { setSelected(new Set()); setQuery(tag); }}
                           className="cursor-pointer truncate rounded-md bg-elevated/65 px-1.5 py-0.5 text-[11px] text-fg-muted hover:text-accent"
                         >
                           #{tag}
@@ -510,7 +618,7 @@ export function AssetsPage() {
                   </div>
                 )}
                 <div className={`flex items-center gap-1 ${list ? "w-48" : "border-t border-line px-3 py-2.5"}`}>
-                  {playable ? (
+                  {playable || asset.kind === "image" ? (
                     <Button
                       size="sm"
                       disabled={timelineBusy !== null}
@@ -535,6 +643,9 @@ export function AssetsPage() {
         </div>
       )}
 
+      {action === "group" && <GroupDialog assets={checked} groups={groups} onSave={moveGroup} onClose={() => setAction(null)} />}
+      {action === "compare" && <CompareDialog assets={checked} details={mediaDetails} onClose={() => setAction(null)} />}
+      {action === "export" && <ExportAssetsDialog assets={checked} onClose={() => setAction(null)} />}
       {preview && <PreviewDialog asset={preview} onClose={() => setPreview(null)} />}
       <AssetEditDialog asset={editing} onClose={() => setEditing(null)} onSubmit={saveEdit} />
       <Dialog
