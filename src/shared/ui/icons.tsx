@@ -1,4 +1,5 @@
 import type { SVGProps } from "react";
+import logo from "../../assets/logo.svg";
 
 type IconProps = SVGProps<SVGSVGElement>;
 
@@ -20,14 +21,7 @@ function Svg({ children, ...props }: IconProps) {
 }
 
 export function LogoMark({ className = "h-9 w-9" }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 32 32" className={`shrink-0 ${className}`} aria-hidden="true">
-      <rect width="32" height="32" rx="9" fill="#5453ee" />
-      <path d="M4 22 10 9h4L8 22z" fill="#aab8ff" />
-      <path d="M10 22 16 9h4l-6 13z" fill="white" />
-      <path d="M16 22 21.4 10l6.4 10.5q.8 1.5-1 1.5z" fill="white" />
-    </svg>
-  );
+  return <img src={logo} alt="" draggable={false} className={`shrink-0 ${className}`} />;
 }
 
 export function GridIcon(props: IconProps) {
