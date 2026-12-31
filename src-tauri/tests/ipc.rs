@@ -314,3 +314,175 @@ fn audio_waveform_and_timeline_keyframes_over_ipc() {
     assert_eq!(restored["clips"][0]["volumeKeyframes"], frames);
     fs::remove_dir_all(temp).unwrap();
 }
+
+#[test]
+fn project_backup_restores_as_copy_and_rejects_invalid_media_over_ipc() {
+    let (app, temp) = build_app();
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let send = |cmd: &str, args: Value| get_ipc_response(&webview, request(cmd, args));
+    let run = |cmd: &str, args: Value| -> Value { send(cmd, args).unwrap().deserialize().unwrap() };
+    let project = run(
+        "project_create",
+        json!({"input":{"name":"版本管理", "aspectRatio":"9:16"}}),
+    );
+    let id = &project["id"];
+    let file = temp.join("片头.png");
+    {
+        let mut png = png::Encoder::new(fs::File::create(&file).unwrap(), 1, 1);
+        png.set_color(png::ColorType::Rgb);
+        png.write_header()
+            .unwrap()
+            .write_image_data(&[123, 10, 240])
+            .unwrap();
+    }
+    let rows = run(
+        "assets_import",
+        json!({"projectId":id,"sourcePaths":[file,file]}),
+    );
+    let a = &rows[0]["id"];
+    let b = &rows[1]["id"];
+    assert_eq!(rows[0]["favorite"], false);
+    run(
+        "assets_organize",
+        json!({"projectId":id,"ids":[a,b],"groupName":"  片头  ","favorite":true}),
+    );
+    assert!(
+        send(
+            "assets_organize",
+            json!({"projectId":id,"ids":[a,"missing"],"favorite":false})
+        )
+        .is_err()
+    );
+    let folder = run(
+        "assets_export",
+        json!({"projectId":id,"ids":[a,b],"destination":temp}),
+    );
+    let output = std::path::Path::new(folder.as_str().unwrap());
+    for name in ["001-片头.png", "002-片头.png"] {
+        assert_eq!(
+            fs::read(output.join(name)).unwrap(),
+            fs::read(&file).unwrap()
+        );
+    }
+    let canvas = run("canvases_list", json!({"projectId":id}));
+    run(
+        "canvas_save",
+        json!({"canvasId":canvas[0]["id"],"graph":{
+            "nodes":[
+                {"id":"old-group","type":"group","position":{"x":0,"y":0}},
+                {"id":"old-node","type":"imageGen","position":{"x":12,"y":31},
+                 "data":{"parentId":"old-group", "assetId":a,"history":[{"assetId":b}]}}
+            ],
+            "edges":[{"id":"old-edge","source":"old-group","target":"old-node"}],
+            "viewport":{"x":100,"y":-10,"zoom":0.65}
+        }}),
+    );
+    run("canvas_create", json!({"projectId":id,"name":"片尾"}));
+    let scene = run(
+        "scene_create",
+        json!({"projectId":id,"input":{"title":"清晨"}}),
+    );
+    run(
+        "shot_create",
+        json!({"projectId":id,"input":{"sceneId":scene["id"],"title":"片头", "prompt":"日出", "model":"mock-video-v1"}}),
+    );
+    run(
+        "timeline_save",
+        json!({"projectId":id,"input":{"clips":[
+            {"id":"old-clip","projectId":id,"track":"video","assetId":a,"duration":3,"videoLayer":1,
+             "scaleKeyframes":[{"time":0,"value":0.8}]}
+        ]}}),
+    );
+    run(
+        "setting_set",
+        json!({"key":"defaultAspectRatio", "value":"21:9"}),
+    );
+    let backup = run("project_backup", json!({"id":id,"destination":temp}));
+    let root = std::path::Path::new(backup.as_str().unwrap());
+    let manifest = root.join("motion-project.json");
+    let json = fs::read_to_string(&manifest).unwrap();
+    assert!(!json.contains("defaultAspectRatio"));
+    assert!(!json.contains(project["rootDir"].as_str().unwrap()));
+    let restored = run("project_restore", json!({"source":backup}));
+    let pid = &restored["id"];
+    assert_ne!(pid, id);
+    assert_ne!(restored["rootDir"], project["rootDir"]);
+    let new_assets = run("assets_list", json!({"projectId":pid}));
+    for item in new_assets.as_array().unwrap() {
+        assert_ne!(item["id"], *a);
+        assert_ne!(item["id"], *b);
+        assert_eq!(item["groupName"], "片头");
+        assert_eq!(item["favorite"], true);
+        assert_eq!(
+            fs::read(item["absolutePath"].as_str().unwrap()).unwrap(),
+            fs::read(&file).unwrap()
+        );
+    }
+    let canvases = run("canvases_list", json!({"projectId":pid}));
+    assert_eq!(canvases.as_array().unwrap().len(), 2);
+    let copy = canvases
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["nodeCount"] == 2)
+        .unwrap();
+    let graph = run("canvas_load", json!({"canvasId":copy["id"]}));
+    let node = graph["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["type"] == "imageGen")
+        .unwrap();
+    assert_ne!(node["id"], "old-node");
+    assert_eq!(graph["edges"][0]["target"], node["id"]);
+    assert_eq!(graph["edges"][0]["source"], node["data"]["parentId"]);
+    assert_eq!(graph["viewport"]["zoom"], 0.65);
+    for key in [
+        &node["data"]["assetId"],
+        &node["data"]["history"][0]["assetId"],
+    ] {
+        assert!(
+            new_assets
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == *key)
+        );
+    }
+    let board = run("storyboard_load", json!({"projectId":pid}));
+    assert_ne!(board["scenes"][0]["id"], scene["id"]);
+    assert_eq!(board["scenes"][0]["id"], board["shots"][0]["sceneId"]);
+    let timeline = run("timeline_load", json!({"projectId":pid}));
+    assert_eq!(timeline["clips"][0]["assetId"], node["data"]["assetId"]);
+    assert_eq!(timeline["clips"][0]["videoLayer"], 1);
+    assert_eq!(timeline["clips"][0]["scaleKeyframes"][0]["value"], 0.8);
+
+    // 不接受路径穿越、损坏的媒体、无效剪辑。创建到一半的项目与文件必须一并回滚。
+    let mut data: Value = serde_json::from_str(&json).unwrap();
+    data["assets"][0]["relativePath"] = json!("../片头.png");
+    fs::write(&manifest, data.to_string()).unwrap();
+    assert!(send("project_restore", json!({"source":backup})).is_err());
+    let mut data: Value = serde_json::from_str(&json).unwrap();
+    data["timeline"]["clips"][0]["duration"] = json!(-1);
+    fs::write(&manifest, data.to_string()).unwrap();
+    assert!(send("project_restore", json!({"source":backup})).is_err());
+    fs::write(&manifest, &json).unwrap();
+    let media = root.join("media/0.png");
+    fs::write(&media, b"damaged").unwrap();
+    assert!(send("project_restore", json!({"source":backup})).is_err());
+    #[cfg(unix)]
+    {
+        fs::remove_file(&media).unwrap();
+        std::os::unix::fs::symlink(&file, &media).unwrap();
+        assert!(send("project_restore", json!({"source":backup})).is_err());
+    }
+    assert_eq!(run("projects_list", json!({})).as_array().unwrap().len(), 2);
+    assert_eq!(fs::read_dir(temp.join("data/projects")).unwrap().count(), 2);
+    assert_eq!(
+        run("timeline_load", json!({"projectId":id}))["clips"][0]["id"],
+        "old-clip"
+    );
+    fs::remove_dir_all(temp).unwrap();
+}

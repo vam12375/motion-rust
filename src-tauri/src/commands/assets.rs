@@ -122,3 +122,20 @@ pub async fn assets_organize(
     (state.emit)("assets-changed", json!({ "projectId": project_id }));
     Ok(())
 }
+
+#[tauri::command]
+pub async fn assets_export(
+    state: State<'_, AppState>,
+    project_id: String,
+    ids: Vec<String>,
+    destination: std::path::PathBuf,
+) -> AppResult<std::path::PathBuf> {
+    use crate::project::transfer;
+    let (root, rows) = state
+        .db
+        .call(move |conn| transfer::selected_assets(conn, &project_id, &ids))
+        .await?;
+    tauri::async_runtime::spawn_blocking(move || transfer::export(&root, rows, &destination))
+        .await
+        .map_err(|err| AppError::Internal(format!("素材导出线程失败：{err}")))?
+}
