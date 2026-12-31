@@ -4,6 +4,10 @@ process.env.no_proxy = process.env.NO_PROXY;
 
 import { defineConfig } from "@playwright/test";
 
+// 使用独立端口，确保测试只访问本次启动的工作区。
+const port = 1422;
+const baseURL = `http://127.0.0.1:${port}`;
+
 export default defineConfig({
   testDir: "./tests/e2e",
   timeout: 90_000,
@@ -11,15 +15,15 @@ export default defineConfig({
   workers: 1,
   reporter: [["list"]],
   use: {
-    baseURL: "http://127.0.0.1:1420",
-    channel: (process.env.PLAYWRIGHT_CHANNEL ?? "chrome") || undefined,
+    baseURL,
+    channel: process.env.PLAYWRIGHT_CHANNEL || undefined,
     headless: true,
     trace: "retain-on-failure",
   },
   webServer: {
-    command: "pnpm dev",
-    url: "http://127.0.0.1:1420",
-    reuseExistingServer: true,
+    command: `pnpm dev --host 127.0.0.1 --port ${port}`,
+    url: baseURL,
+    reuseExistingServer: false,
     timeout: 60_000,
   },
 });
