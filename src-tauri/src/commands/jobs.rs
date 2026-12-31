@@ -31,6 +31,24 @@ pub async fn job_retry(state: State<'_, AppState>, id: String) -> AppResult<Job>
 }
 
 #[tauri::command]
+pub async fn job_regenerate(state: State<'_, AppState>, id: String) -> AppResult<Job> {
+    state.queue.regenerate_job(id).await
+}
+
+#[tauri::command]
+pub async fn job_reconcile(
+    state: State<'_, AppState>,
+    id: String,
+    remote_task_id: Option<String>,
+    confirmed_not_accepted: bool,
+) -> AppResult<Job> {
+    state
+        .queue
+        .reconcile_job(id, remote_task_id, confirmed_not_accepted)
+        .await
+}
+
+#[tauri::command]
 pub async fn queue_pause(state: State<'_, AppState>, paused: bool) -> AppResult<QueueStatus> {
     state.queue.set_paused(paused);
     let status = state.queue.status().await?;

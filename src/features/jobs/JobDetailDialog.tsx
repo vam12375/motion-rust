@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { jobsApi, type JobDetail } from "../../shared/bridge/jobs";
+import { jobsApi, type Job, type JobDetail } from "../../shared/bridge/jobs";
 import { errorMessage, formatDateTime } from "../../shared/format";
 import { AssetThumbnail } from "../../shared/ui/AssetThumbnail";
 import { Button } from "../../shared/ui/Button";
@@ -7,18 +7,26 @@ import { Dialog } from "../../shared/ui/Dialog";
 import { StatusBadge, statusLabel } from "../../shared/ui/StatusBadge";
 import { RefreshIcon, VideoIcon } from "../../shared/ui/icons";
 import { Feedback } from "./ProductionUI";
+import { JobResolutionDialog } from "./JobResolutionDialog";
 
 export function JobDetailDialog({
   jobId,
   providerName,
   status,
+  regenerated,
+  onOpen,
+  onUpdated,
   onClose,
 }: {
   jobId: string;
   providerName: (id: string) => string;
   status?: string;
+  regenerated: Job[];
+  onOpen: (jobId: string) => void;
+  onUpdated: () => Promise<void>;
   onClose: () => void;
 }) {
+  const [resolution, setResolution] = useState<"reconcile" | "regenerate" | null>(null);
   const [detail, setDetail] = useState<JobDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -43,6 +51,24 @@ export function JobDetailDialog({
   }, [jobId, status, load]);
 
   const job = detail?.job;
+  const sourceId = job?.sourceJobId;
+  if (job && resolution) {
+    return (
+      <JobResolutionDialog
+        job={job}
+        lastAttemptAt={detail.attempts[detail.attempts.length - 1]?.startedAt}
+        provider={providerName(job.providerId)}
+        mode={resolution}
+        onBack={() => setResolution(null)}
+        onSuccess={(next) => {
+          setResolution(null);
+          if (next.id === jobId) void load();
+          else onOpen(next.id);
+          void onUpdated();
+        }}
+      />
+    );
+  }
 
   return (
     <Dialog
@@ -52,13 +78,22 @@ export function JobDetailDialog({
       widthClass="max-w-2xl"
       footer={
         <>
+          {job && ["succeeded", "failed", "unknown", "canceled"].includes(job.status) && (
+            <Button className="mr-auto" disabled={loading} onClick={() => setResolution("regenerate")}>
+              重新生成
+            </Button>
+          )}
           <Button variant="ghost" size="sm" onClick={() => void load()} disabled={loading}>
             <RefreshIcon className="h-3.5 w-3.5" />
             刷新
           </Button>
-          <Button variant="primary" onClick={onClose}>
-            关闭
-          </Button>
+          {job?.status === "unknown" ? (
+            <Button variant="primary" disabled={loading} onClick={() => setResolution("reconcile")}>
+              核对结果
+            </Button>
+          ) : (
+            <Button variant="primary" onClick={onClose}>关闭</Button>
+          )}
         </>
       }
     >
@@ -87,6 +122,21 @@ export function JobDetailDialog({
             </div>
             <StatusBadge status={job.status} />
           </div>
+
+          {(sourceId || regenerated.length > 0) && (
+            <div className="flex flex-wrap gap-2">
+              {sourceId && (
+                <Button size="sm" title={sourceId} onClick={() => onOpen(sourceId)}>
+                  原任务 {sourceId.slice(0, 8)}
+                </Button>
+              )}
+              {regenerated.map((item) => (
+                <Button key={item.id} size="sm" title={item.id} onClick={() => onOpen(item.id)}>
+                  新任务 {item.id.slice(0, 8)} · {statusLabel(item.status)}
+                </Button>
+              ))}
+            </div>
+          )}
 
           <div className="rounded-xl border border-line bg-base/70 p-3.5">
             <h3 className="font-medium text-fg">提示词</h3>
@@ -156,6 +206,7 @@ export function JobDetailDialog({
                     <div className="min-w-0">
                       <div className="font-mono text-xs wrap-anywhere text-fg-muted">
                         #{attempt.attemptNo} · {statusLabel(attempt.status)}
+                        {attempt.responseSummary && <span className="ml-2">{attempt.responseSummary}</span>}
                         {attempt.errorMessage ? (
                           <span className="ml-2 text-danger">{attempt.errorMessage}</span>
                         ) : null}
@@ -165,9 +216,11 @@ export function JobDetailDialog({
                         {attempt.finishedAt ? ` → ${formatDateTime(attempt.finishedAt)}` : ""}
                       </div>
                     </div>
-                    <span className="shrink-0 font-mono text-[11px] text-fg-subtle">
-                      {attempt.providerJobId?.slice(0, 18) ?? ""}
-                    </span>
+                    {attempt.providerJobId && (
+                      <span className="max-w-[42%] select-all font-mono text-[11px] break-all text-fg-subtle">
+                        {attempt.providerJobId}
+                      </span>
+                    )}
                   </div>
                 ))}
               </div>

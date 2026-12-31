@@ -10,7 +10,7 @@ export type JobActionResult = { accepted: Set<string>; errors: string[]; message
 
 export function actionFor(job: Job) {
   if (["queued", "submitting", "running", "downloading"].includes(job.status)) return "cancel";
-  if (["failed", "canceled", "unknown"].includes(job.status)) return "retry";
+  if (job.canRetry && ["failed", "canceled"].includes(job.status)) return "retry";
   return null;
 }
 
@@ -49,9 +49,13 @@ export function JobActionDialog({
   const [progress, setProgress] = useState<number | null>(null);
   const busy = progress !== null;
   const retry = action.kind === "retry";
-  const label = retry ? "重试" : "取消";
+  const label = retry ? "恢复" : "取消";
   const count = action.jobs.length;
-  const pending = action.jobs.filter((job) => job.status === "unknown").length;
+  const remote = action.jobs.filter((job) => job.remoteTaskId).length;
+  const recovery = [
+    remote > 0 && `${remote} 个任务只会查询、下载或登记已有结果，不会重新提交。`,
+    count > remote && `${count - remote} 个未受理的任务将重新排队，提交后可能计费。`,
+  ].filter(Boolean).join("");
 
   async function confirm() {
     if (busy) return;
@@ -69,7 +73,9 @@ export function JobActionDialog({
         try {
           const result = await jobsApi[action.kind](job.id);
           if (
-            retry ? result.status === "queued" : ["cancel_requested", "canceled"].includes(result.status)
+            retry
+              ? ["queued", "running", "downloading"].includes(result.status)
+              : ["cancel_requested", "canceled"].includes(result.status)
           ) {
             accepted.add(job.id);
           } else {
@@ -83,7 +89,7 @@ export function JobActionDialog({
       setProgress(accepted.size + errors.length);
     }
     const summary = retry
-      ? accepted.size + " 个任务已重新排队"
+      ? "已恢复 " + accepted.size + " 个任务"
       : "已请求取消 " + accepted.size + " 个任务";
     const message = !accepted.size
       ? count + " 个任务均未处理，请查看原因。"
@@ -100,8 +106,8 @@ export function JobActionDialog({
       }}
       description={
         retry
-          ? "以下任务将重新加入队列，可能再次计费。"
-          : "排队中的任务将被取消。已提交的任务会请求停止，仍可能计费。"
+          ? recovery
+          : "排队中的任务将被取消。已提交的任务可能只会停止本地跟踪，远端仍可能继续执行并计费。"
       }
       footer={
         <>
@@ -114,11 +120,6 @@ export function JobActionDialog({
         </>
       }
     >
-      {pending > 0 && (
-        <p className="mb-3 text-[13px] text-danger">
-          有 {pending} 个任务的远端状态待确认，请先与服务商核对，避免重复生成。
-        </p>
-      )}
       <ActionList jobs={action.jobs} />
     </Dialog>
   );

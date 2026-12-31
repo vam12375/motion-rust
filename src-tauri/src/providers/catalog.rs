@@ -219,12 +219,12 @@ pub fn set_routes(conn: &Connection, routes: GatewayRoutes) -> AppResult<()> {
 
 fn ensure_idle(conn: &Connection, id: &str) -> AppResult<()> {
     let active: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM generation_jobs WHERE provider_id = ?1 AND status IN ('queued', 'submitting', 'running', 'downloading', 'cancel_requested'))",
+        "SELECT EXISTS(SELECT 1 FROM generation_jobs WHERE provider_id = ?1 AND status IN ('queued', 'submitting', 'running', 'downloading', 'cancel_requested', 'unknown'))",
         [id], |row| row.get(0),
     )?;
     if active {
         return Err(AppError::Validation(
-            "该供应商仍有视频任务，请等待完成或取消后再修改连接或删除供应商".into(),
+            "该供应商仍有未完成或待确认的视频任务。请先在任务中心核对并处理这些任务，再修改连接或删除供应商。".into(),
         ));
     }
     Ok(())

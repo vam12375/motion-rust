@@ -233,7 +233,7 @@ export function BatchPage() {
   };
 
   const actionLabel =
-    action?.kind === "delete" ? "删除批次" : action?.kind === "cancel" ? "取消批次" : "重试任务";
+    action?.kind === "delete" ? "删除批次" : action?.kind === "cancel" ? "取消批次" : "恢复任务";
 
   return (
     <div className="mx-auto grid max-w-[1480px] grid-cols-[minmax(0,1.34fr)_minmax(320px,1fr)] items-start gap-4 px-5 py-6 xl:gap-5 xl:px-7">
@@ -513,7 +513,7 @@ export function BatchPage() {
           <ListPlaceholder
             icon={<BatchIcon className="size-6" />}
             title="还没有批次"
-            description="创建批次后，可以在这里跟踪进度和重试失败的任务。"
+            description="创建批次后，可以在这里跟踪进度和恢复任务。"
           />
         ) : (
           <div className="divide-y divide-line">
@@ -555,10 +555,10 @@ export function BatchPage() {
         <p className="text-sm font-medium wrap-anywhere text-fg">{action?.batch.name}</p>
         <p className="mt-2 text-[13px] leading-relaxed text-fg-muted">
           {action?.kind === "delete"
-            ? "将永久删除该批次及其任务记录。生成的素材会保留在素材库。"
+            ? "将永久删除该批次及其任务记录。生成的素材和已用于重新生成的原任务会保留。"
             : action?.kind === "cancel"
-              ? "将请求取消此批次中排队和运行中的任务，已提交的任务仍可能计费。"
-              : "将重新提交此批次中失败、已取消及待确认的任务，可能再次计费。请先向服务商核对待确认任务。"}
+              ? "将请求取消排队和运行中的任务，跳过待确认任务。已提交的任务可能只会停止本地跟踪，远端仍可能继续执行并计费。"
+              : "只恢复可安全处理的任务，跳过待确认任务。已有远端 ID 的任务只查询、下载或登记结果。未受理的任务会重新排队，提交后可能计费。"}
         </p>
         {actionError && (
           <div className="mt-3">

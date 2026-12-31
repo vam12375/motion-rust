@@ -6,10 +6,15 @@ use crate::error::{AppError, AppResult};
 use crate::queue::model::{Job, JobAttempt, NewJob};
 use crate::util::{new_id, now_iso};
 
-const JOB_COLUMNS: &str = "id, project_id, batch_id, shot_id, provider_id, model, prompt, negative_prompt, params, status, progress, remote_task_id, output_path, output_asset_id, error_type, error_message, attempt_count, created_at, updated_at, started_at, finished_at, canvas_node_id";
+pub(crate) const JOB_COLUMNS: &str = "id, project_id, batch_id, shot_id, provider_id, model, prompt, negative_prompt, params, status, progress, remote_task_id, output_path, output_asset_id, error_type, error_message, attempt_count, created_at, updated_at, started_at, finished_at, canvas_node_id, source_job_id";
 
-fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+pub(crate) fn can_retry(status: &str) -> bool {
+    matches!(status, "failed" | "canceled")
+}
+
+pub(crate) fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
     let params_raw: String = row.get(8)?;
+    let status: String = row.get(9)?;
     Ok(Job {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -20,7 +25,8 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         prompt: row.get(6)?,
         negative_prompt: row.get(7)?,
         params: serde_json::from_str(&params_raw).unwrap_or_else(|_| serde_json::json!({})),
-        status: row.get(9)?,
+        can_retry: can_retry(&status),
+        status,
         progress: row.get(10)?,
         remote_task_id: row.get(11)?,
         output_path: row.get(12)?,
@@ -33,6 +39,7 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         started_at: row.get(19)?,
         finished_at: row.get(20)?,
         canvas_node_id: row.get(21)?,
+        source_job_id: row.get(22)?,
     })
 }
 
@@ -108,46 +115,78 @@ pub fn insert_job(conn: &Connection, job: &NewJob) -> AppResult<Job> {
     get_job(conn, &job.id)
 }
 
-/// 将任务置为提交中，并返回新的 attempt 编号。
-pub fn mark_submitting(conn: &Connection, job_id: &str) -> AppResult<i64> {
-    let now = now_iso();
-    let attempt_no: i64 = conn.query_row(
-        "SELECT COALESCE(MAX(attempt_no), 0) + 1 FROM job_attempts WHERE job_id = ?1",
-        params![job_id],
-        |row| row.get(0),
+/// 新的付费请求使用独立 ID，保留原始模型、连接、分辨率和素材引用快照。
+pub fn regenerate(conn: &Connection, job_id: &str) -> AppResult<Job> {
+    let tx = conn.unchecked_transaction()?;
+    let id = new_id();
+    let changed = tx.execute(
+        "INSERT INTO generation_jobs (id, source_job_id, project_id, shot_id, canvas_node_id,
+            provider_id, model, prompt, negative_prompt, params, created_at, updated_at)
+         SELECT ?2, id, project_id, shot_id, canvas_node_id, provider_id, model, prompt,
+            negative_prompt, params, ?3, ?3 FROM generation_jobs
+         WHERE id = ?1 AND status IN ('failed','canceled','succeeded','unknown')",
+        params![job_id, id, now_iso()],
     )?;
-    let changed = conn.execute(
-        "UPDATE generation_jobs SET status = 'submitting', progress = 0, error_type = NULL, error_message = NULL, next_poll_at = NULL, updated_at = ?2 WHERE id = ?1 AND status = 'queued'",
-        params![job_id, now],
-    )?;
-    if changed == 0 {
-        return Ok(0);
+    if changed != 1 {
+        return Err(AppError::Validation(
+            "任务不存在或仍在执行，无法重新生成".into(),
+        ));
     }
-    conn.execute(
-        "INSERT INTO job_attempts (id, job_id, attempt_no, started_at, status) VALUES (?1, ?2, ?3, ?4, 'running')",
-        params![new_id(), job_id, attempt_no, now],
+    let job = get_job(&tx, &id)?;
+    if let Some(shot) = &job.shot_id {
+        update_shot_status(&tx, shot, "queued", None)?;
+    }
+    tx.commit()?;
+    Ok(job)
+}
+
+/// 提交与手动恢复分别记录，后者始终带原远端 ID，不覆盖上次失败的原因。
+fn begin_attempt(conn: &Connection, job_id: &str, remote_id: Option<&str>) -> AppResult<i64> {
+    let attempt_no: i64 = conn.query_row(
+        "UPDATE generation_jobs SET attempt_count = attempt_count + 1 WHERE id = ?1 RETURNING attempt_count",
+        [job_id], |row| row.get(0),
     )?;
     conn.execute(
-        "UPDATE generation_jobs SET attempt_count = ?2 WHERE id = ?1",
-        params![job_id, attempt_no],
+        "INSERT INTO job_attempts (id, job_id, attempt_no, started_at, status, provider_job_id, response_summary)
+         VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6)",
+        params![new_id(), job_id, attempt_no, now_iso(), remote_id, remote_id.map(|_| "恢复原任务，未重新提交")],
     )?;
     Ok(attempt_no)
 }
 
-/// 提交成功进入运行态。仅当任务仍处于 submitting 时生效，避免覆盖并发取消。
+pub fn mark_submitting(conn: &Connection, job_id: &str) -> AppResult<i64> {
+    let tx = conn.unchecked_transaction()?;
+    let changed = tx.execute(
+        "UPDATE generation_jobs SET status = 'submitting', progress = 0, error_type = NULL,
+            error_message = NULL, next_poll_at = NULL, updated_at = ?2
+         WHERE id = ?1 AND status = 'queued' AND remote_task_id IS NULL",
+        params![job_id, now_iso()],
+    )?;
+    if changed == 0 {
+        return Ok(0);
+    }
+    let attempt = begin_attempt(&tx, job_id, None)?;
+    tx.commit()?;
+    Ok(attempt)
+}
+
+/// 提交期间收到取消请求也要持久化返回的 ID，交给下一次调度停止跟踪。
 pub fn mark_running(conn: &Connection, job_id: &str, remote_task_id: &str) -> AppResult<bool> {
-    let now = now_iso();
-    let changed = conn.execute(
-        "UPDATE generation_jobs SET status = 'running', remote_task_id = ?2, started_at = ?3, updated_at = ?3, failures = 0, next_poll_at = NULL WHERE id = ?1 AND status = 'submitting'",
-        params![job_id, remote_task_id, now],
+    let tx = conn.unchecked_transaction()?;
+    let changed = tx.execute(
+        "UPDATE generation_jobs SET status = CASE WHEN status = 'submitting' THEN 'running' ELSE status END,
+            remote_task_id = ?2, started_at = ?3, updated_at = ?3, failures = 0, next_poll_at = NULL
+         WHERE id = ?1 AND status IN ('submitting','cancel_requested') AND remote_task_id IS NULL",
+        params![job_id, remote_task_id, now_iso()],
     )?;
     if changed == 0 {
         return Ok(false);
     }
-    conn.execute(
-        "UPDATE job_attempts SET provider_job_id = ?2 WHERE job_id = ?1 AND attempt_no = (SELECT MAX(attempt_no) FROM job_attempts WHERE job_id = ?1)",
+    tx.execute(
+        "UPDATE job_attempts SET provider_job_id = ?2 WHERE job_id = ?1 AND status = 'running'",
         params![job_id, remote_task_id],
     )?;
+    tx.commit()?;
     Ok(true)
 }
 
@@ -165,6 +204,27 @@ pub fn mark_downloading(conn: &Connection, job_id: &str) -> AppResult<bool> {
         params![job_id, now_iso()],
     )?;
     Ok(changed > 0)
+}
+
+/// 文件已完整落盘。即使稍后的素材事务失败，也可单独补登记。
+pub fn record_download(conn: &Connection, job_id: &str, output: &str) -> AppResult<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let status: Option<String> = tx
+        .query_row(
+            "UPDATE generation_jobs SET output_path = ?2, updated_at = ?3
+         WHERE id = ?1 AND status IN ('downloading','cancel_requested') RETURNING status",
+            params![job_id, output, now_iso()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if status.is_some() {
+        tx.execute(
+            "UPDATE job_attempts SET output_path = ?2 WHERE job_id = ?1 AND status = 'running'",
+            params![job_id, output],
+        )?;
+    }
+    tx.commit()?;
+    Ok(status.as_deref() == Some("downloading"))
 }
 
 pub fn mark_succeeded(
@@ -193,7 +253,7 @@ pub fn mark_failed(
 ) -> AppResult<bool> {
     let now = now_iso();
     let changed = conn.execute(
-        "UPDATE generation_jobs SET status = 'failed', error_type = ?2, error_message = ?3, next_poll_at = NULL, finished_at = ?4, updated_at = ?4 WHERE id = ?1 AND status NOT IN ('canceled', 'succeeded')",
+        "UPDATE generation_jobs SET status = 'failed', error_type = ?2, error_message = ?3, next_poll_at = NULL, finished_at = ?4, updated_at = ?4 WHERE id = ?1 AND status IN ('queued','submitting','running','downloading')",
         params![job_id, error_type, error_message, now],
     )?;
     if changed == 0 {
@@ -207,23 +267,55 @@ pub fn mark_failed(
         Some(error_message),
         None,
     )?;
+    refresh_shot_after_stop(conn, job_id, "failed")?;
     Ok(true)
 }
 
 pub fn mark_canceled(conn: &Connection, job_id: &str) -> AppResult<()> {
-    let now = now_iso();
-    conn.execute(
-        "UPDATE generation_jobs SET status = 'canceled', next_poll_at = NULL, finished_at = ?2, updated_at = ?2 WHERE id = ?1",
-        params![job_id, now],
+    let changed = conn.execute(
+        "UPDATE generation_jobs SET status = 'canceled', next_poll_at = NULL, finished_at = ?2, updated_at = ?2
+         WHERE id = ?1 AND status IN ('queued','cancel_requested','running','downloading')",
+        params![job_id, now_iso()],
     )?;
-    finish_latest_attempt(conn, job_id, "canceled", None, None, None)?;
+    if changed > 0 {
+        finish_latest_attempt(conn, job_id, "canceled", None, None, None)?;
+        refresh_shot_after_stop(conn, job_id, "draft")?;
+    }
     Ok(())
 }
 
 pub fn mark_unknown(conn: &Connection, job_id: &str, message: &str) -> AppResult<()> {
-    conn.execute(
-        "UPDATE generation_jobs SET status = 'unknown', error_type = 'provider_unknown', error_message = ?2, updated_at = ?3 WHERE id = ?1",
+    let changed = conn.execute(
+        "UPDATE generation_jobs SET status = 'unknown', error_type = 'provider_unknown', error_message = ?2,
+            next_poll_at = NULL, updated_at = ?3 WHERE id = ?1 AND remote_task_id IS NULL
+            AND status IN ('submitting','running','downloading','cancel_requested')",
         params![job_id, message, now_iso()],
+    )?;
+    if changed > 0 {
+        finish_latest_attempt(
+            conn,
+            job_id,
+            "unknown",
+            Some("provider_unknown"),
+            Some(message),
+            None,
+        )?;
+        refresh_shot_after_stop(conn, job_id, "unknown")?;
+    }
+    Ok(())
+}
+
+/// 一个镜头可能对应多次生成。停止其中一项时保留其它活动任务及已完成的结果。
+fn refresh_shot_after_stop(conn: &Connection, job_id: &str, fallback: &str) -> AppResult<()> {
+    conn.execute(
+        "UPDATE shots SET status = CASE
+            WHEN EXISTS(SELECT 1 FROM generation_jobs WHERE shot_id = shots.id AND status IN
+                ('queued','submitting','running','downloading','cancel_requested')) THEN 'queued'
+            WHEN output_asset_id IS NOT NULL THEN 'done'
+            WHEN EXISTS(SELECT 1 FROM generation_jobs WHERE shot_id = shots.id AND status = 'unknown') THEN 'unknown'
+            ELSE ?2 END, updated_at = ?3
+         WHERE id = (SELECT shot_id FROM generation_jobs WHERE id = ?1)",
+        params![job_id, fallback, now_iso()],
     )?;
     Ok(())
 }
@@ -238,44 +330,114 @@ fn finish_latest_attempt(
 ) -> AppResult<()> {
     conn.execute(
         "UPDATE job_attempts SET status = ?2, finished_at = ?3, error_type = ?4, error_message = ?5, output_path = COALESCE(?6, output_path)
-         WHERE job_id = ?1 AND attempt_no = (SELECT MAX(attempt_no) FROM job_attempts WHERE job_id = ?1)",
+         WHERE job_id = ?1 AND status = 'running' AND attempt_no = (SELECT MAX(attempt_no) FROM job_attempts WHERE job_id = ?1)",
         params![job_id, status, now_iso(), error_type, error_message, output_path],
     )?;
     Ok(())
 }
 
-/// 请求取消：排队中的直接取消，运行中的标记为 cancel_requested 交给调度器处理。
+/// 提交中的任务要等待提交结果，以免丢失远端 ID。待确认任务只能通过核对结束。
 pub fn request_cancel(conn: &Connection, job_id: &str) -> AppResult<Job> {
-    let job = get_job(conn, job_id)?;
-    match job.status.as_str() {
-        "queued" | "submitting" | "unknown" => {
-            mark_canceled(conn, job_id)?;
-        }
-        "running" | "downloading" => {
-            conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    match get_job(&tx, job_id)?.status.as_str() {
+        "queued" => mark_canceled(&tx, job_id)?,
+        "submitting" | "running" | "downloading" => {
+            tx.execute(
                 "UPDATE generation_jobs SET status = 'cancel_requested', updated_at = ?2 WHERE id = ?1",
                 params![job_id, now_iso()],
             )?;
         }
         _ => {}
     }
-    get_job(conn, job_id)
+    let job = get_job(&tx, job_id)?;
+    tx.commit()?;
+    Ok(job)
 }
 
-/// 重置失败/取消/未知任务为排队状态，保留历史 attempt。
-pub fn reset_for_retry(conn: &Connection, job_id: &str) -> AppResult<Job> {
-    let job = get_job(conn, job_id)?;
-    if !matches!(job.status.as_str(), "failed" | "canceled" | "unknown") {
-        return Err(AppError::Validation(format!(
-            "当前状态（{}）不允许重试",
-            job.status
-        )));
-    }
+/// 仅尚未受理的任务回到创建队列。已受理的任务从查询或素材登记继续。
+fn resume(conn: &Connection, job: &Job, remote_id: Option<&str>) -> AppResult<Job> {
+    let status = match remote_id {
+        None => "queued",
+        Some(_) if job.output_path.is_some() => "downloading",
+        Some(_) => "running",
+    };
     conn.execute(
-        "UPDATE generation_jobs SET status = 'queued', progress = 0, remote_task_id = NULL, error_type = NULL, error_message = NULL, started_at = NULL, finished_at = NULL, failures = 0, next_poll_at = NULL, updated_at = ?2 WHERE id = ?1",
-        params![job_id, now_iso()],
+        "UPDATE generation_jobs SET status = ?2, remote_task_id = ?3,
+            progress = CASE WHEN ?3 IS NULL THEN 0 ELSE progress END,
+            started_at = CASE WHEN ?3 IS NULL THEN NULL ELSE COALESCE(started_at, ?4) END,
+            error_type = NULL, error_message = NULL, finished_at = NULL,
+            failures = 0, next_poll_at = NULL, updated_at = ?4 WHERE id = ?1",
+        params![job.id, status, remote_id, now_iso()],
     )?;
-    get_job(conn, job_id)
+    if let Some(id) = remote_id {
+        begin_attempt(conn, &job.id, Some(id))?;
+    }
+    if let Some(shot) = &job.shot_id {
+        update_shot_status(conn, shot, "queued", None)?;
+    }
+    get_job(conn, &job.id)
+}
+
+pub fn reset_for_retry(conn: &Connection, job_id: &str) -> AppResult<Job> {
+    let tx = conn.unchecked_transaction()?;
+    let job = get_job(&tx, job_id)?;
+    if !job.can_retry {
+        return Err(AppError::Validation(if job.status == "unknown" {
+            "请先到服务商后台核对该任务是否已受理".into()
+        } else {
+            "当前任务无法恢复".into()
+        }));
+    }
+    let resumed = resume(&tx, &job, job.remote_task_id.as_deref())?;
+    tx.commit()?;
+    Ok(resumed)
+}
+
+pub fn reconcile(
+    conn: &Connection,
+    job_id: &str,
+    remote_task_id: Option<&str>,
+    confirmed_not_accepted: bool,
+) -> AppResult<Job> {
+    let tx = conn.unchecked_transaction()?;
+    let job = get_job(&tx, job_id)?;
+    if job.status != "unknown" || job.remote_task_id.is_some() {
+        return Err(AppError::Validation("仅待确认任务可核对结果".into()));
+    }
+    let remote_id = remote_task_id.map(str::trim).filter(|id| !id.is_empty());
+    let resolved = match (remote_id, confirmed_not_accepted) {
+        (Some(id), false) if crate::providers::valid_remote_task_id(id) => {
+            let taken: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM generation_jobs WHERE provider_id = ?1 AND remote_task_id = ?2)",
+                params![job.provider_id, id], |row| row.get(0),
+            )?;
+            if taken {
+                return Err(AppError::Validation("该远端任务 ID 已关联其他任务".into()));
+            }
+            resume(&tx, &job, Some(id))?
+        }
+        (None, true) => {
+            tx.execute(
+                "UPDATE generation_jobs SET status = 'canceled', finished_at = ?2, updated_at = ?2,
+                 error_type = NULL, error_message = NULL, next_poll_at = NULL WHERE id = ?1",
+                params![job_id, now_iso()],
+            )?;
+            tx.execute(
+                "UPDATE job_attempts SET response_summary = '用户已向服务商确认未受理'
+                 WHERE job_id = ?1 AND attempt_no = ?2",
+                params![job_id, job.attempt_count],
+            )?;
+            refresh_shot_after_stop(&tx, job_id, "draft")?;
+            get_job(&tx, job_id)?
+        }
+        _ => {
+            return Err(AppError::Validation(
+                "请填写有效的远端任务 ID，或确认服务商未受理".into(),
+            ));
+        }
+    };
+    tx.commit()?;
+    Ok(resolved)
 }
 
 /// 活动任务数量按服务商统计。
@@ -300,7 +462,7 @@ pub fn queued_jobs(conn: &Connection, per_provider: i64) -> AppResult<Vec<Job>> 
     let mut stmt = conn.prepare(&format!(
         "WITH pending AS (
            SELECT id, ROW_NUMBER() OVER (PARTITION BY provider_id ORDER BY created_at, id) AS position
-           FROM generation_jobs WHERE status = 'queued' AND (next_poll_at IS NULL OR next_poll_at <= ?2)
+           FROM generation_jobs WHERE status = 'queued' AND remote_task_id IS NULL AND (next_poll_at IS NULL OR next_poll_at <= ?2)
          ) SELECT {JOB_COLUMNS} FROM generation_jobs WHERE id IN (SELECT id FROM pending WHERE position <= ?1)
            ORDER BY created_at, id"
     ))?;
@@ -404,7 +566,7 @@ pub fn requeue_after_failure(
 ) -> AppResult<()> {
     let now = now_iso();
     let changed = conn.execute(
-        "UPDATE generation_jobs SET status = 'queued', progress = 0, remote_task_id = NULL, error_type = ?2, error_message = ?3, next_poll_at = ?4, updated_at = ?5 WHERE id = ?1 AND status = 'submitting'",
+        "UPDATE generation_jobs SET status = 'queued', progress = 0, error_type = ?2, error_message = ?3, next_poll_at = ?4, updated_at = ?5 WHERE id = ?1 AND status = 'submitting' AND remote_task_id IS NULL",
         params![job_id, error_type, error_message, next_poll_at, now],
     )?;
     if changed == 0 {
@@ -421,11 +583,29 @@ pub fn requeue_after_failure(
     Ok(())
 }
 
-/// 启动恢复：提交中却没有远端 id 的任务无法确认是否已在远端扣费，标记为 unknown 避免自动重发。
+/// 中断的提交可能已被受理。已有远端 ID 的旧记录也绝不能再次派发创建请求。
 pub fn recover_interrupted(conn: &Connection) -> AppResult<usize> {
-    let changed = conn.execute(
-        "UPDATE generation_jobs SET status = 'unknown', error_type = 'provider_unknown', error_message = '应用在提交过程中退出，远端状态未知，请手动重试', updated_at = ?1 WHERE status = 'submitting' AND remote_task_id IS NULL",
-        params![now_iso()],
+    let tx = conn.unchecked_transaction()?;
+    let resumed = tx.execute(
+        "UPDATE generation_jobs SET status = 'running', next_poll_at = NULL, updated_at = ?1
+         WHERE status IN ('queued','submitting','unknown') AND remote_task_id IS NOT NULL",
+        [now_iso()],
     )?;
-    Ok(changed)
+    let interrupted = {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM generation_jobs WHERE remote_task_id IS NULL
+             AND status IN ('submitting','cancel_requested','running','downloading')",
+        )?;
+        stmt.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for id in &interrupted {
+        mark_unknown(
+            &tx,
+            id,
+            "应用在提交过程中退出，请先到服务商后台核对是否已受理。",
+        )?;
+    }
+    tx.commit()?;
+    Ok(interrupted.len() + resumed)
 }

@@ -22,6 +22,8 @@ export interface ProviderInfo {
 
 export interface Job {
   id: string;
+  sourceJobId: string | null;
+  canRetry: boolean;
   projectId: string;
   batchId: string | null;
   shotId: string | null;
@@ -76,6 +78,9 @@ export const jobsApi = {
   detail: (id: string) => invoke<JobDetail>("job_detail", { id }),
   cancel: (id: string) => invoke<Job>("job_cancel", { id }),
   retry: (id: string) => invoke<Job>("job_retry", { id }),
+  regenerate: (id: string) => invoke<Job>("job_regenerate", { id }),
+  reconcile: (id: string, remoteTaskId: string | null, confirmedNotAccepted: boolean) =>
+    invoke<Job>("job_reconcile", { id, remoteTaskId, confirmedNotAccepted }),
   pause: (paused: boolean) => invoke<QueueStatus>("queue_pause", { paused }),
   status: () => invoke<QueueStatus>("queue_status"),
 };

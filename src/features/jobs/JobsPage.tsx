@@ -160,6 +160,7 @@ export function JobsPage() {
         job.prompt,
         job.model,
         job.id,
+        job.sourceJobId,
         job.batchId,
         job.remoteTaskId,
         providerName(job.providerId),
@@ -321,7 +322,7 @@ export function JobsPage() {
                   disabled={!retryable.length}
                   onClick={() => setAction({ kind: "retry", jobs: retryable })}
                 >
-                  <RefreshIcon className="size-3.5" /> 批量重试（{retryable.length}）
+                  <RefreshIcon className="size-3.5" /> 批量恢复（{retryable.length}）
                 </Button>
                 <Button
                   size="sm"
@@ -390,7 +391,7 @@ export function JobsPage() {
                       checked={allSelected}
                       disabled={!selectable.length}
                       aria-label="全选当前可操作任务"
-                      title="全选当前列表中可取消或重试的任务"
+                      title="全选当前列表中可取消或恢复的任务"
                       className="block size-4 cursor-pointer accent-accent disabled:cursor-default"
                       ref={(input) => {
                         if (input) input.indeterminate = selected.length > 0 && !allSelected;
@@ -421,6 +422,7 @@ export function JobsPage() {
                     providerName(job.providerId),
                     formatDateTime(job.createdAt),
                     job.batchId && "批次 " + job.batchId.slice(0, 6),
+                    job.sourceJobId && "来自任务 " + job.sourceJobId.slice(0, 8),
                   ]
                     .filter(Boolean)
                     .join(" · ");
@@ -524,10 +526,10 @@ export function JobsPage() {
                           {kind === "retry" && (
                             <button
                               type="button"
-                              aria-label="重试任务"
+                              aria-label="恢复任务"
                               onClick={() => setAction({ kind, jobs: [job] })}
                               className="icon-button hover:bg-accent/10 hover:text-accent"
-                              title="重试任务"
+                              title="恢复任务"
                             >
                               <RefreshIcon className="size-3.5" />
                             </button>
@@ -558,7 +560,10 @@ export function JobsPage() {
           key={detailId}
           jobId={detailId}
           providerName={providerName}
-          status={jobs.find((job) => job.id === detailId)?.status}
+          status={jobList.find((job) => job.id === detailId)?.status}
+          regenerated={jobList.filter((job) => job.sourceJobId === detailId)}
+          onOpen={setDetailId}
+          onUpdated={reload}
           onClose={() => setDetailId(null)}
         />
       )}

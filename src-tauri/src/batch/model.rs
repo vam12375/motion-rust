@@ -28,11 +28,13 @@ pub struct BatchCounts {
     pub succeeded: i64,
     pub failed: i64,
     pub canceled: i64,
+    pub unknown: i64,
+    pub retryable: i64,
 }
 
 impl BatchCounts {
     pub fn total(&self) -> i64 {
-        self.queued + self.active + self.succeeded + self.failed + self.canceled
+        self.queued + self.active + self.succeeded + self.failed + self.canceled + self.unknown
     }
 
     pub fn derived_status(&self) -> &'static str {
@@ -40,6 +42,8 @@ impl BatchCounts {
             "running"
         } else if self.queued > 0 {
             "queued"
+        } else if self.unknown > 0 {
+            "unknown"
         } else if self.total() == 0 {
             "empty"
         } else {

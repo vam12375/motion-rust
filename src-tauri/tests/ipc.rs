@@ -343,6 +343,92 @@ fn canvas_storyboard_and_batch_commands_over_ipc() {
 }
 
 #[test]
+fn job_reconciliation_and_regeneration_over_ipc() {
+    use motion_rust_lib::queue::repository as jobs;
+
+    let (app, temp) = build_app();
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let send = |cmd: &str, args: Value| get_ipc_response(&webview, request(cmd, args));
+    let run = |cmd: &str, args: Value| -> Value { send(cmd, args).unwrap().deserialize().unwrap() };
+    let project = run(
+        "project_create",
+        json!({"input": {"name": "任务恢复", "aspectRatio": "16:9"}}),
+    );
+    let batch = run(
+        "batch_create",
+        json!({"projectId": project["id"], "input": {
+            "name": "中断的批次", "providerId": "mock", "model": "mock-video-v1",
+            "promptLines": [{"prompt": "海面日出", "negativePrompt": "模糊", "copies": 2}]
+        }}),
+    );
+    let first = batch["jobs"][0]["id"].as_str().unwrap();
+    let second = batch["jobs"][1]["id"].as_str().unwrap();
+    // 模拟两次创建请求发出后应用退出，后续所有用户操作均经 IPC。
+    app.state::<AppState>()
+        .db
+        .with_conn(|conn| {
+            jobs::mark_submitting(conn, first)?;
+            jobs::mark_submitting(conn, second)?;
+            assert_eq!(jobs::recover_interrupted(conn)?, 2);
+            Ok(())
+        })
+        .unwrap();
+    let before = run("job_detail", json!({"id": first}));
+    assert_eq!(before["job"]["status"], "unknown");
+    assert_eq!(before["job"]["canRetry"], false);
+    assert!(send("job_retry", json!({"id": first})).is_err());
+    let reconcile = |id: &str, remote: Option<&str>, rejected: bool| {
+        json!({
+            "id": id,
+            "remoteTaskId": remote,
+            "confirmedNotAccepted": rejected
+        })
+    };
+    for args in [
+        reconcile(first, None, false),
+        reconcile(first, Some("remote-1"), true),
+        reconcile(first, Some("../invalid"), false),
+    ] {
+        assert!(send("job_reconcile", args).is_err());
+    }
+    assert_eq!(run("job_detail", json!({"id": first})), before);
+    let resumed = run("job_reconcile", reconcile(first, Some("remote-1"), false));
+    assert_eq!(resumed["id"], first);
+    assert_eq!(resumed["status"], "running");
+    assert_eq!(resumed["remoteTaskId"], "remote-1");
+    let recovered = run("job_detail", json!({"id": first}));
+    assert_eq!(recovered["attempts"][0]["status"], "unknown");
+    assert_eq!(recovered["attempts"][1]["providerJobId"], "remote-1");
+    assert!(send("job_regenerate", json!({"id": first})).is_err());
+    assert!(send("job_reconcile", reconcile(second, Some("remote-1"), false)).is_err());
+
+    let source = run("job_detail", json!({"id": second}));
+    let child = run("job_regenerate", json!({"id": second}));
+    assert_ne!(child["id"], second);
+    assert_eq!(child["sourceJobId"], second);
+    assert_eq!(child.get("batchId"), Some(&Value::Null));
+    assert_eq!(child["status"], "queued");
+    assert_eq!(child["attemptCount"], 0);
+    for field in ["providerId", "model", "prompt", "negativePrompt", "params"] {
+        assert_eq!(child[field], source["job"][field]);
+    }
+    assert_eq!(run("job_detail", json!({"id": second})), source);
+    let detail = run("batch_detail", json!({"id": batch["id"]}));
+    assert_eq!(detail["totalJobs"], 2);
+    assert_eq!(detail["jobs"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["counts"]["unknown"], 1);
+    assert_eq!(detail["counts"]["retryable"], 0);
+    let rejected = run("job_reconcile", reconcile(second, None, true));
+    assert_eq!(rejected["status"], "canceled");
+    assert_eq!(rejected["canRetry"], true);
+    let reloaded = run("job_detail", json!({"id": child["id"]}));
+    assert_eq!(reloaded["job"]["sourceJobId"], second);
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
 fn audio_waveform_and_timeline_keyframes_over_ipc() {
     use motion_rust_lib::media::ffmpeg;
     if !ffmpeg::ffmpeg_available() {

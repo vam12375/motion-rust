@@ -28,7 +28,7 @@ const hints: Partial<Record<Section, string>> = {
   canvas: "无限画布 节点",
   storyboard: "镜头 场景 shots",
   batch: "参数预设 preset 生成视频",
-  jobs: "批量任务 队列 重试 取消 queue",
+  jobs: "批量任务 队列 恢复任务 待确认 核对结果 重新生成 重试 取消 queue",
   assets: "导入 媒体 media",
   timeline: "剪辑 预览 字幕 导出 波形 关键帧 edit export",
 };

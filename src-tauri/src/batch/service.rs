@@ -594,6 +594,111 @@ mod tests {
     }
 
     #[test]
+    fn batch_recovery_skips_uncertain_jobs_and_keeps_remote_ids() {
+        let (db, project_id, root) = setup();
+        db.with_conn(|conn| {
+            let created = create(conn, &project_id, input())?;
+            let batch_id = &created.batch.id;
+            let unknown = &created.jobs[0].id;
+            let accepted = &created.jobs[1].id;
+            queue_repo::mark_submitting(conn, unknown)?;
+            queue_repo::mark_unknown(conn, unknown, "提交响应中断")?;
+            queue_repo::mark_submitting(conn, accepted)?;
+            queue_repo::mark_running(conn, accepted, "remote-1")?;
+            queue_repo::mark_failed(conn, accepted, "network", "查询失败")?;
+
+            let stopped = cancel(conn, batch_id)?;
+            assert_eq!(stopped.batch.status, "unknown");
+            assert_eq!(stopped.counts.total(), 3);
+            assert_eq!(stopped.counts.unknown, 1);
+            assert_eq!(stopped.counts.failed, 1);
+            assert_eq!(stopped.counts.canceled, 1);
+            assert_eq!(stopped.counts.retryable, 2);
+            assert_eq!(stopped.jobs.iter().filter(|job| job.can_retry).count(), 2);
+
+            let resumed = retry_failed(conn, batch_id)?;
+            assert_eq!(resumed.counts.unknown, 1);
+            assert_eq!(resumed.counts.active, 1);
+            assert_eq!(resumed.counts.queued, 1);
+            assert_eq!(resumed.counts.retryable, 0);
+            assert_eq!(resumed.jobs[0].status, "unknown");
+            assert_eq!(queue_repo::list_attempts(conn, unknown)?.len(), 1);
+            assert_eq!(resumed.jobs[1].status, "running");
+            assert_eq!(resumed.jobs[1].remote_task_id.as_deref(), Some("remote-1"));
+            assert_eq!(resumed.jobs[2].status, "queued");
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn batch_deletion_protects_active_and_uncertain_jobs() {
+        let (db, project_id, root) = setup();
+        db.with_conn(|conn| {
+            let created = create(conn, &project_id, input())?;
+            let batch_id = &created.batch.id;
+            cancel(conn, batch_id)?;
+            for status in [
+                "queued",
+                "submitting",
+                "running",
+                "downloading",
+                "cancel_requested",
+                "unknown",
+            ] {
+                conn.execute(
+                    "UPDATE generation_jobs SET status = ?1 WHERE id = ?2",
+                    [status, &created.jobs[2].id],
+                )?;
+                assert!(matches!(
+                    delete(conn, batch_id),
+                    Err(AppError::Validation(_))
+                ));
+                assert_eq!(detail(conn, batch_id)?.jobs.len(), 3);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn deleting_batch_keeps_regeneration_source_and_its_attempt_history() {
+        let (db, project_id, root) = setup();
+        db.with_conn(|conn| {
+            let created = create(conn, &project_id, input())?;
+            let batch_id = &created.batch.id;
+            let source = &created.jobs[0].id;
+            queue_repo::mark_submitting(conn, source)?;
+            queue_repo::mark_failed(conn, source, "input", "请求被拒绝")?;
+            cancel(conn, batch_id)?;
+            let child = queue_repo::regenerate(conn, source)?;
+            assert!(child.batch_id.is_none());
+            // 模拟在清理任务之后、移除批次时写入失败，所有原任务均应回滚。
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON generation_batches
+                 BEGIN SELECT RAISE(ABORT, 'delete failed'); END;",
+            )?;
+            assert!(matches!(delete(conn, batch_id), Err(AppError::Database(_))));
+            assert_eq!(detail(conn, batch_id)?.jobs.len(), 3);
+            conn.execute_batch("DROP TRIGGER fail_delete")?;
+
+            delete(conn, batch_id)?;
+            let original = queue_repo::get_job(conn, source)?;
+            assert!(original.batch_id.is_none());
+            assert_eq!(original.status, "failed");
+            assert_eq!(queue_repo::list_attempts(conn, source)?.len(), 1);
+            let child = queue_repo::get_job(conn, &child.id)?;
+            assert_eq!(child.source_job_id.as_ref(), Some(source));
+            assert_eq!(queue_repo::list_jobs(conn, &project_id)?.len(), 2);
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn creates_batch_from_shots_and_manages_batch() {
         let (db, project_id, root) = setup();
         let shot_ids = db
@@ -652,16 +757,26 @@ mod tests {
         let canceled = db.with_conn(|conn| cancel(conn, &detail.batch.id)).unwrap();
         assert_eq!(canceled.counts.canceled, 2);
         assert_eq!(canceled.batch.status, "done");
+        let shot = db
+            .with_conn(|conn| storyboard_repo::get_shot(conn, &shot_ids[0]))
+            .unwrap();
+        assert_eq!(shot.status, "draft");
 
         // 重试失败/取消的任务
         let retried = db
             .with_conn(|conn| retry_failed(conn, &detail.batch.id))
             .unwrap();
         assert_eq!(retried.counts.queued, 2);
+        let shot = db
+            .with_conn(|conn| storyboard_repo::get_shot(conn, &shot_ids[0]))
+            .unwrap();
+        assert_eq!(shot.status, "queued");
 
         // 批次列表与删除
         let summaries = db.with_conn(|conn| list(conn, &project_id)).unwrap();
         assert_eq!(summaries.len(), 1);
+        assert!(db.with_conn(|conn| delete(conn, &detail.batch.id)).is_err());
+        db.with_conn(|conn| cancel(conn, &detail.batch.id)).unwrap();
         db.with_conn(|conn| delete(conn, &detail.batch.id)).unwrap();
         assert!(
             db.with_conn(|conn| list(conn, &project_id))

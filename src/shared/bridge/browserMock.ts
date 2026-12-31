@@ -268,22 +268,12 @@ function loadState(): MockState {
         }
       }
     }
-    // 重新加载时把中断的非终态任务放回队列。
     for (const list of Object.values(state.jobs)) {
       for (const job of list) {
-        job._attempts ??= [];
-        if (["submitting", "running", "downloading", "cancel_requested"].includes(job.status)) {
-          job.status = "queued";
-          job.progress = 0;
-          job.remoteTaskId = null;
-          const attempt = job._attempts[job._attempts.length - 1];
-          if (attempt && attempt.status === "running") {
-            attempt.status = "failed";
-            attempt.errorType = "provider_unknown";
-            attempt.errorMessage = "应用在任务执行过程中重新加载，已将任务放回队列";
-            attempt.finishedAt = nowIso();
-          }
-        }
+        recoverJob(job);
+      }
+      for (const job of list) {
+        if (job.status === "unknown") refreshShotAfterStop(state, job);
       }
     }
     return state;
@@ -1026,6 +1016,36 @@ function exportShots(projectId: string, format: string): string {
 
 /* ------------------------------ 批次与队列 ------------------------------ */
 
+function recoverJob(job: JobRecord): void {
+  job._attempts ??= [];
+  job.sourceJobId ??= null;
+  // 旧版重新排队时会清空远端 ID。没有明确拒绝记录时保留为待确认，不能随重启再次派发。
+  const legacy = job.canRetry == null && job.attemptCount > 0 &&
+    ["queued", "failed", "canceled"].includes(job.status);
+  const rejected = job.attemptCount === 1 && job.status === "failed" &&
+    ["input", "auth"].includes(job.errorType ?? "") && !/^HTTP (5|409)/i.test(job.errorMessage ?? "");
+  const interrupted = ["submitting", "running", "downloading", "cancel_requested"].includes(job.status);
+  if (job.remoteTaskId && ["submitting", "queued", "unknown"].includes(job.status)) {
+    job.status = "running";
+  }
+  if (job.remoteTaskId && job.status === "running") {
+    job._startedAt ??= Date.now();
+  } else if (!job.remoteTaskId && (interrupted || (legacy && !rejected))) {
+    job.status = "unknown";
+    job.errorType = "provider_unknown";
+    job.errorMessage = "任务中断，服务商可能已受理，请先核对结果。" + (job.errorMessage ?? "");
+    job.updatedAt = nowIso();
+    const attempt = job._attempts[job._attempts.length - 1];
+    if (attempt?.status === "running") {
+      attempt.status = "unknown";
+      attempt.errorType = job.errorType;
+      attempt.errorMessage = job.errorMessage;
+      attempt.finishedAt = job.updatedAt;
+    }
+  }
+  job.canRetry = ["failed", "canceled"].includes(job.status);
+}
+
 function jobsOf(projectId: string): JobRecord[] {
   requireProject(projectId);
   state.jobs[projectId] ??= [];
@@ -1037,15 +1057,17 @@ function publicJob(job: JobRecord): Job {
 }
 
 function countsForBatch(batchId: string): BatchCounts {
-  const counts: BatchCounts = { queued: 0, active: 0, succeeded: 0, failed: 0, canceled: 0 };
+  const counts: BatchCounts = { queued: 0, active: 0, succeeded: 0, failed: 0, canceled: 0, unknown: 0, retryable: 0 };
   for (const list of Object.values(state.jobs)) {
     for (const job of list) {
       if (job.batchId !== batchId) continue;
+      if (job.canRetry) counts.retryable += 1;
       if (job.status === "queued") counts.queued += 1;
       else if (["submitting", "running", "downloading", "cancel_requested"].includes(job.status)) {
         counts.active += 1;
       } else if (job.status === "succeeded") counts.succeeded += 1;
-      else if (job.status === "failed" || job.status === "unknown") counts.failed += 1;
+      else if (job.status === "failed") counts.failed += 1;
+      else if (job.status === "unknown") counts.unknown += 1;
       else if (job.status === "canceled") counts.canceled += 1;
     }
   }
@@ -1053,9 +1075,10 @@ function countsForBatch(batchId: string): BatchCounts {
 }
 
 function derivedBatchStatus(counts: BatchCounts): string {
-  const total = counts.queued + counts.active + counts.succeeded + counts.failed + counts.canceled;
+  const total = counts.queued + counts.active + counts.succeeded + counts.failed + counts.canceled + counts.unknown;
   if (counts.active > 0) return "running";
   if (counts.queued > 0) return "queued";
+  if (counts.unknown > 0) return "unknown";
   if (total === 0) return "empty";
   return "done";
 }
@@ -1111,22 +1134,15 @@ function checkMaxJobs(maxJobs: number | null | undefined): number | null {
   return maxJobs;
 }
 
-function newJobRecord(projectId: string, fields: {
-  batchId: string;
-  shotId: string | null;
-  canvasNodeId: string | null;
-  referenceAssetId?: string | null;
-  providerId: string;
-  model: string;
-  prompt: string;
-  negativePrompt: string;
-  durationSeconds: number;
-  aspectRatio: string;
-}): JobRecord {
+function newJobRecord(projectId: string, fields: Pick<Job,
+  "batchId" | "shotId" | "canvasNodeId" | "providerId" | "model" | "prompt" | "negativePrompt" | "params"
+> & { sourceJobId?: string }): JobRecord {
   const now = nowIso();
   return {
     id: newId(),
     projectId,
+    sourceJobId: fields.sourceJobId ?? null,
+    canRetry: false,
     batchId: fields.batchId,
     shotId: fields.shotId,
     canvasNodeId: fields.canvasNodeId,
@@ -1134,8 +1150,7 @@ function newJobRecord(projectId: string, fields: {
     model: fields.model,
     prompt: fields.prompt,
     negativePrompt: fields.negativePrompt,
-    params: { durationSeconds: fields.durationSeconds, aspectRatio: fields.aspectRatio,
-      ...(fields.referenceAssetId && { referenceAssetId: fields.referenceAssetId }) },
+    params: plain(fields.params),
     status: "queued",
     progress: 0,
     remoteTaskId: null,
@@ -1237,13 +1252,12 @@ function submitBatch(projectId: string, input: BatchCreateInput): BatchDetail {
         batchId,
         shotId: item.shotId,
         canvasNodeId: item.canvasNodeId,
-        referenceAssetId: item.referenceAssetId,
         providerId,
         model,
         prompt: item.prompt,
         negativePrompt: item.negativePrompt,
-        durationSeconds: item.durationSeconds,
-        aspectRatio,
+        params: { durationSeconds: item.durationSeconds, aspectRatio,
+          ...(item.referenceAssetId && { referenceAssetId: item.referenceAssetId }) },
       }),
     );
   }
@@ -1328,8 +1342,7 @@ function submitBatchFromShots(projectId: string, input: ShotsBatchInput): BatchD
         model: chosenModel,
         prompt,
         negativePrompt: shot.negativePrompt,
-        durationSeconds: shot.durationSeconds,
-        aspectRatio: shot.aspectRatio,
+        params: { durationSeconds: shot.durationSeconds, aspectRatio: shot.aspectRatio },
       }),
     );
     shot.status = "queued";
@@ -1342,47 +1355,78 @@ function submitBatchFromShots(projectId: string, input: ShotsBatchInput): BatchD
   return batchDetail(batch);
 }
 
-function resetJobForRetry(job: JobRecord): void {
-  job.status = "queued";
-  job.progress = 0;
-  job.remoteTaskId = null;
-  job.errorType = null;
-  job.errorMessage = null;
-  job.startedAt = null;
-  job.finishedAt = null;
-  job.updatedAt = nowIso();
-  delete job._startedAt;
-  delete job._duration;
-  delete job._phaseAt;
+function beginAttempt(job: JobRecord): void {
+  const startedAt = nowIso();
+  job.attemptCount += 1;
+  job._attempts.push({
+    id: newId(),
+    jobId: job.id,
+    attemptNo: job.attemptCount,
+    startedAt,
+    finishedAt: null,
+    status: "running",
+    providerJobId: job.remoteTaskId,
+    errorType: null,
+    errorMessage: null,
+    responseSummary: job.remoteTaskId ? "恢复原任务，未重新提交" : null,
+    outputPath: null,
+  });
+  job.updatedAt = startedAt;
 }
 
-function cancelJobInternal(projectId: string, job: JobRecord): void {
-  const now = nowIso();
-  if (["queued", "submitting", "unknown"].includes(job.status)) {
-    job.status = "canceled";
-    job.finishedAt = now;
-    job.updatedAt = now;
-    const attempt = job._attempts[job._attempts.length - 1];
-    if (attempt && attempt.status === "running") {
-      attempt.status = "canceled";
-      attempt.finishedAt = now;
+function resumeJob(job: JobRecord): void {
+  job.canRetry = false;
+  job.errorType = null;
+  job.errorMessage = null;
+  job.finishedAt = null;
+  job.updatedAt = nowIso();
+  if (job.remoteTaskId) {
+    job.status = job.outputPath ? "downloading" : "running";
+    job.startedAt ??= job.updatedAt;
+    job._startedAt ??= Date.now();
+    beginAttempt(job);
+  } else {
+    job.status = "queued";
+    job.progress = 0;
+    job.startedAt = null;
+  }
+  if (job.shotId) {
+    const shot = findShot(job.projectId, job.shotId);
+    if (shot) {
+      shot.status = "queued";
+      shot.updatedAt = job.updatedAt;
     }
-    if (job.shotId) {
-      const shot = findShot(projectId, job.shotId);
-      if (shot) {
-        shot.status = "draft";
-        shot.updatedAt = now;
-      }
-    }
-  } else if (job.status === "running" || job.status === "downloading") {
-    job.status = "cancel_requested";
-    job.updatedAt = now;
   }
 }
 
-function markJobCanceled(projectId: string, job: JobRecord): void {
+function cancelJobInternal(job: JobRecord): void {
+  if (job.status === "queued") {
+    markJobCanceled(job);
+  } else if (["submitting", "running", "downloading"].includes(job.status)) {
+    job.status = "cancel_requested";
+    job.updatedAt = nowIso();
+  }
+}
+
+function refreshShotAfterStop(data: MockState, job: JobRecord): void {
+  if (!job.shotId) return;
+  const shot = data.storyboards[job.projectId]?.shots.find((item) => item.id === job.shotId);
+  if (!shot) return;
+  const related = data.jobs[job.projectId].filter((item) => item.shotId === shot.id);
+  if (related.some((item) => ["queued", "submitting", "running", "downloading", "cancel_requested"].includes(item.status))) {
+    shot.status = "queued";
+  } else if (shot.outputAssetId) {
+    shot.status = "done";
+  } else {
+    shot.status = related.some((item) => item.status === "unknown") ? "unknown" : "draft";
+  }
+  shot.updatedAt = nowIso();
+}
+
+function markJobCanceled(job: JobRecord): void {
   const now = nowIso();
   job.status = "canceled";
+  job.canRetry = true;
   job.finishedAt = now;
   job.updatedAt = now;
   const attempt = job._attempts[job._attempts.length - 1];
@@ -1390,13 +1434,7 @@ function markJobCanceled(projectId: string, job: JobRecord): void {
     attempt.status = "canceled";
     attempt.finishedAt = now;
   }
-  if (job.shotId) {
-    const shot = findShot(projectId, job.shotId);
-    if (shot) {
-      shot.status = "draft";
-      shot.updatedAt = now;
-    }
-  }
+  refreshShotAfterStop(state, job);
 }
 
 function jobDurationMs(): number {
@@ -1442,7 +1480,8 @@ function completeJob(projectId: string, job: JobRecord): void {
   job.status = "succeeded";
   job.progress = 1;
   job.outputPath = `assets/generated/${job.id}.mp4`;
-  const asset = createGeneratedAsset(projectId, job);
+  const asset = state.assets[projectId]?.find((entry) => entry.jobId === job.id) ??
+    createGeneratedAsset(projectId, job);
   job.outputAssetId = asset.id;
   job.finishedAt = now;
   job.updatedAt = now;
@@ -1532,31 +1571,9 @@ function tick(): void {
       ).length;
       for (const job of list) {
         if (active >= MOCK_PROVIDER.concurrency) break;
-        if (job.status !== "queued") continue;
-        const startedAt = nowIso();
+        if (job.status !== "queued" || job.remoteTaskId) continue;
         job.status = "submitting";
-        job.progress = 0;
-        job.remoteTaskId = null;
-        job.errorType = null;
-        job.errorMessage = null;
-        job.startedAt = null;
-        job.finishedAt = null;
-        job.updatedAt = startedAt;
-        job.attemptCount += 1;
-        const attemptNo = job._attempts.length + 1;
-        job._attempts.push({
-          id: newId(),
-          jobId: job.id,
-          attemptNo,
-          startedAt,
-          finishedAt: null,
-          status: "running",
-          providerJobId: null,
-          errorType: null,
-          errorMessage: null,
-          responseSummary: null,
-          outputPath: null,
-        });
+        beginAttempt(job);
         job._phaseAt = now + 40;
         active += 1;
         changed.add(projectId);
@@ -1566,8 +1583,9 @@ function tick(): void {
 
   for (const [projectId, list] of Object.entries(state.jobs)) {
     for (const job of list) {
-      if (job.status === "submitting" && (job._phaseAt ?? 0) <= now) {
-        job.status = "running";
+      if (job.status === "submitting" || (job.status === "cancel_requested" && !job.remoteTaskId)) {
+        if ((job._phaseAt ?? 0) > now) continue;
+        if (job.status === "submitting") job.status = "running";
         job.remoteTaskId = `mock:${Date.now()}:${job.id.slice(0, 8)}`;
         job.startedAt = nowIso();
         job.updatedAt = job.startedAt;
@@ -1599,7 +1617,7 @@ function tick(): void {
         emitAssetsChanged(projectId);
         changed.add(projectId);
       } else if (job.status === "cancel_requested") {
-        markJobCanceled(projectId, job);
+        markJobCanceled(job);
         changed.add(projectId);
       }
     }
@@ -2047,13 +2065,13 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
       const id = String(args.id);
       requireProject(id);
       const active = (state.jobs[id] ?? []).filter((job) =>
-        ["queued", "submitting", "running", "downloading", "cancel_requested"].includes(
+        ["queued", "submitting", "running", "downloading", "cancel_requested", "unknown"].includes(
           job.status,
         ),
       ).length;
       if (active > 0) {
         fail(
-          `该项目仍有 ${active} 个排队或运行中的生成任务，请先暂停派发、取消任务或等待完成后再删除`,
+          `该项目仍有 ${active} 个进行中或待确认的生成任务，请先处理后再删除`,
         );
       }
       state.projects = state.projects.filter((item) => item.id !== id);
@@ -2459,7 +2477,7 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
     case "batch_cancel": {
       const { projectId, batch } = findBatch(String(args.id));
       for (const job of state.jobs[projectId] ?? []) {
-        if (job.batchId === batch.id) cancelJobInternal(projectId, job);
+        if (job.batchId === batch.id) cancelJobInternal(job);
       }
       batch.updatedAt = nowIso();
       emit("jobs-changed", { projectId });
@@ -2472,16 +2490,7 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
       const { projectId, batch } = findBatch(String(args.id));
       const now = nowIso();
       for (const job of state.jobs[projectId] ?? []) {
-        if (job.batchId !== batch.id) continue;
-        if (!["failed", "canceled", "unknown"].includes(job.status)) continue;
-        resetJobForRetry(job);
-        if (job.shotId) {
-          const shot = findShot(projectId, job.shotId);
-          if (shot) {
-            shot.status = "queued";
-            shot.updatedAt = now;
-          }
-        }
+        if (job.batchId === batch.id && job.canRetry) resumeJob(job);
       }
       batch.updatedAt = now;
       emit("jobs-changed", { projectId });
@@ -2492,12 +2501,19 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
     }
     case "batch_delete": {
       const { projectId, batch } = findBatch(String(args.id));
+      const counts = countsForBatch(batch.id);
+      if (counts.queued || counts.active || counts.unknown) fail("请先处理进行中和待确认的任务");
       state.batches[projectId] = (state.batches[projectId] ?? []).filter(
         (item) => item.id !== batch.id,
       );
-      state.jobs[projectId] = (state.jobs[projectId] ?? []).filter(
-        (job) => job.batchId !== batch.id,
-      );
+      const list = jobsOf(projectId);
+      const sources = new Set(list.map((job) => job.sourceJobId));
+      state.jobs[projectId] = list.filter((job) => {
+        if (job.batchId !== batch.id) return true;
+        if (!sources.has(job.id)) return false;
+        job.batchId = null;
+        return true;
+      });
       emit("jobs-changed", { projectId });
       persist();
       return null;
@@ -2520,31 +2536,54 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
     }
     case "job_cancel": {
       const { projectId, job } = findJob(String(args.id));
-      cancelJobInternal(projectId, job);
+      cancelJobInternal(job);
       emit("jobs-changed", { projectId });
       emitQueueStatus();
       ensureTicker();
       persist();
       return publicJob(job);
     }
-    case "job_retry": {
+    case "job_retry":
+    case "job_regenerate":
+    case "job_reconcile": {
       const { projectId, job } = findJob(String(args.id));
-      if (!["failed", "canceled", "unknown"].includes(job.status)) {
-        fail(`当前状态（${job.status}）不允许重试`);
-      }
-      resetJobForRetry(job);
-      if (job.shotId) {
-        const shot = findShot(projectId, job.shotId);
-        if (shot) {
-          shot.status = "queued";
-          shot.updatedAt = nowIso();
+      let result = job;
+      if (cmd === "job_retry") {
+        if (!job.canRetry) fail("当前任务无法恢复");
+        resumeJob(job);
+      } else if (cmd === "job_regenerate") {
+        if (!["succeeded", "failed", "canceled", "unknown"].includes(job.status)) {
+          fail("当前任务无法重新生成");
+        }
+        result = newJobRecord(projectId, { ...job, batchId: null, sourceJobId: job.id });
+        jobsOf(projectId).push(result);
+        resumeJob(result);
+      } else {
+        if (job.status !== "unknown" || job.remoteTaskId) fail("仅待确认任务可核对结果");
+        const remoteId = String(args.remoteTaskId ?? "").trim();
+        if (args.confirmedNotAccepted === true && !remoteId) {
+          job.errorType = null;
+          job.errorMessage = null;
+          const attempt = job._attempts[job._attempts.length - 1];
+          if (attempt) attempt.responseSummary = "用户已向服务商确认未受理";
+          markJobCanceled(job);
+        } else {
+          if (args.confirmedNotAccepted || !/^[A-Za-z0-9._:~-]{1,512}$/.test(remoteId) || [".", ".."].includes(remoteId)) {
+            fail("请填写有效的远端任务 ID，或确认服务商未受理");
+          }
+          if (Object.values(state.jobs).some((list) => list.some((item) =>
+            item.providerId === job.providerId && item.remoteTaskId === remoteId))) {
+            fail("该远端任务 ID 已关联其他任务");
+          }
+          job.remoteTaskId = remoteId;
+          resumeJob(job);
         }
       }
       emit("jobs-changed", { projectId });
       emitQueueStatus();
       ensureTicker();
       persist();
-      return publicJob(job);
+      return publicJob(result);
     }
     case "queue_pause": {
       state.queuePaused = Boolean(args.paused);
@@ -2617,8 +2656,8 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
         fail(`该素材正在时间线中被 ${timelineRefs} 个片段使用，请先从时间线移除后再删除`);
       }
       if (jobsOf(projectId).some((job) => job.params.referenceAssetId === asset.id &&
-        ["queued", "submitting", "running", "downloading", "cancel_requested"].includes(job.status))) {
-        fail("该图片正作为视频任务的首帧，请等待任务完成或取消后再删除");
+        ["queued", "submitting", "running", "downloading", "cancel_requested", "unknown"].includes(job.status))) {
+        fail("该图片正作为视频任务的首帧，请先处理进行中和待确认的任务");
       }
       const nodeRefs = (state.canvases[projectId] ?? [])
         .map((id) => state.canvas[id])

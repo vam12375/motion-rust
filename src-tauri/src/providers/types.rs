@@ -74,11 +74,22 @@ pub enum PollResult {
     Canceled,
 }
 
+/// 远端 ID 只代表一个路径段。手工核对、创建响应和旧任务查询共用同一规则。
+pub(crate) fn valid_remote_task_id(id: &str) -> bool {
+    (1..=512).contains(&id.len())
+        && !matches!(id, "." | "..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:~".contains(&b))
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderFailure {
     pub error_type: String,
     pub message: String,
     pub retryable: bool,
+    /// 仅用于提交阶段。可能已受理时，即使网络错误可重试，也不能再次创建任务。
+    pub submission_uncertain: bool,
 }
 
 impl ProviderFailure {
@@ -88,6 +99,7 @@ impl ProviderFailure {
             error_type: error_type.to_string(),
             message: message.into(),
             retryable,
+            submission_uncertain: !matches!(error_type, "input" | "auth" | "rate_limit"),
         }
     }
 }

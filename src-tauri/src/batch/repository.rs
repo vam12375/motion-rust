@@ -80,11 +80,15 @@ pub fn counts_for_batch(conn: &Connection, batch_id: &str) -> AppResult<BatchCou
     let mut counts = BatchCounts::default();
     for row in rows {
         let (status, count) = row?;
+        if queue_repo::can_retry(&status) {
+            counts.retryable += count;
+        }
         match status.as_str() {
             "queued" => counts.queued += count,
             "submitting" | "running" | "downloading" | "cancel_requested" => counts.active += count,
             "succeeded" => counts.succeeded += count,
-            "failed" | "unknown" => counts.failed += count,
+            "failed" => counts.failed += count,
+            "unknown" => counts.unknown += count,
             "canceled" => counts.canceled += count,
             _ => {}
         }
@@ -95,91 +99,84 @@ pub fn counts_for_batch(conn: &Connection, batch_id: &str) -> AppResult<BatchCou
 pub fn list_batch_jobs(conn: &Connection, batch_id: &str) -> AppResult<Vec<Job>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {} FROM generation_jobs WHERE batch_id = ?1 ORDER BY created_at ASC, id ASC",
-        "id, project_id, batch_id, shot_id, provider_id, model, prompt, negative_prompt, params, status, progress, remote_task_id, output_path, output_asset_id, error_type, error_message, attempt_count, created_at, updated_at, started_at, finished_at, canvas_node_id"
+        queue_repo::JOB_COLUMNS
     ))?;
-    let rows = stmt.query_map(params![batch_id], |row| {
-        let params_raw: String = row.get(8)?;
-        Ok(Job {
-            id: row.get(0)?,
-            project_id: row.get(1)?,
-            batch_id: row.get(2)?,
-            shot_id: row.get(3)?,
-            provider_id: row.get(4)?,
-            model: row.get(5)?,
-            prompt: row.get(6)?,
-            negative_prompt: row.get(7)?,
-            params: serde_json::from_str(&params_raw).unwrap_or_else(|_| serde_json::json!({})),
-            status: row.get(9)?,
-            progress: row.get(10)?,
-            remote_task_id: row.get(11)?,
-            output_path: row.get(12)?,
-            output_asset_id: row.get(13)?,
-            error_type: row.get(14)?,
-            error_message: row.get(15)?,
-            attempt_count: row.get(16)?,
-            created_at: row.get(17)?,
-            updated_at: row.get(18)?,
-            started_at: row.get(19)?,
-            finished_at: row.get(20)?,
-            canvas_node_id: row.get(21)?,
-        })
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
-    }
-    Ok(out)
+    let rows = stmt.query_map([batch_id], queue_repo::row_to_job)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub fn batch_job_ids(conn: &Connection, batch_id: &str) -> AppResult<Vec<String>> {
-    let mut stmt =
-        conn.prepare("SELECT id FROM generation_jobs WHERE batch_id = ?1 ORDER BY created_at ASC")?;
-    let rows = stmt.query_map(params![batch_id], |row| row.get::<_, String>(0))?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
-    }
-    Ok(out)
+    matching_job_ids(conn, batch_id, |_| true)
 }
 
-pub fn cancel_batch(conn: &Connection, batch_id: &str) -> AppResult<()> {
-    let ids = batch_job_ids(conn, batch_id)?;
-    for id in ids {
-        queue_repo::request_cancel(conn, &id)?;
+fn matching_job_ids(
+    conn: &Connection,
+    batch_id: &str,
+    include: impl Fn(&str) -> bool,
+) -> AppResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, status FROM generation_jobs WHERE batch_id = ?1 ORDER BY created_at, id",
+    )?;
+    let mut rows = stmt.query([batch_id])?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        if include(&row.get::<_, String>(1)?) {
+            ids.push(row.get(0)?);
+        }
     }
+    Ok(ids)
+}
+
+fn refresh_batch(conn: &Connection, batch_id: &str) -> AppResult<()> {
+    let counts = counts_for_batch(conn, batch_id)?;
     conn.execute(
-        "UPDATE generation_batches SET status = 'canceled', updated_at = ?2 WHERE id = ?1 AND status != 'done'",
-        params![batch_id, now_iso()],
+        "UPDATE generation_batches SET status = ?2, updated_at = ?3 WHERE id = ?1",
+        params![batch_id, counts.derived_status(), now_iso()],
     )?;
     Ok(())
 }
 
-pub fn retry_failed_in_batch(conn: &Connection, batch_id: &str) -> AppResult<usize> {
-    let jobs = list_batch_jobs(conn, batch_id)?;
-    let mut retried = 0usize;
-    for job in jobs {
-        if matches!(job.status.as_str(), "failed" | "canceled" | "unknown") {
-            queue_repo::reset_for_retry(conn, &job.id)?;
-            if let Some(shot_id) = job.shot_id.clone() {
-                queue_repo::update_shot_status(conn, &shot_id, "queued", None)?;
-            }
-            retried += 1;
-        }
+pub fn cancel_batch(conn: &Connection, batch_id: &str) -> AppResult<()> {
+    let ids = matching_job_ids(conn, batch_id, |status| {
+        matches!(status, "queued" | "submitting" | "running" | "downloading")
+    })?;
+    for id in ids {
+        queue_repo::request_cancel(conn, &id)?;
     }
-    Ok(retried)
+    refresh_batch(conn, batch_id)
+}
+
+pub fn retry_failed_in_batch(conn: &Connection, batch_id: &str) -> AppResult<usize> {
+    let ids = matching_job_ids(conn, batch_id, queue_repo::can_retry)?;
+    for id in &ids {
+        queue_repo::reset_for_retry(conn, id)?;
+    }
+    refresh_batch(conn, batch_id)?;
+    Ok(ids.len())
 }
 
 pub fn delete_batch(conn: &Connection, batch_id: &str) -> AppResult<()> {
-    let ids = batch_job_ids(conn, batch_id)?;
-    for id in ids {
-        conn.execute("DELETE FROM generation_jobs WHERE id = ?1", params![id])?;
-    }
-    let changed = conn.execute(
-        "DELETE FROM generation_batches WHERE id = ?1",
-        params![batch_id],
+    let tx = conn.unchecked_transaction()?;
+    let protected: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM generation_jobs WHERE batch_id = ?1
+         AND status NOT IN ('succeeded','failed','canceled'))",
+        [batch_id],
+        |row| row.get(0),
     )?;
+    if protected {
+        return Err(AppError::Validation("请先处理进行中和待确认的任务".into()));
+    }
+    // 重新生成的来源记录及尝试历史需要保留，删除批次时外键会将其 batch_id 置空。
+    tx.execute(
+        "DELETE FROM generation_jobs WHERE batch_id = ?1 AND NOT EXISTS (
+            SELECT 1 FROM generation_jobs AS child WHERE child.source_job_id = generation_jobs.id
+         )",
+        [batch_id],
+    )?;
+    let changed = tx.execute("DELETE FROM generation_batches WHERE id = ?1", [batch_id])?;
     if changed == 0 {
         return Err(AppError::NotFound(format!("批次 {batch_id}")));
     }
+    tx.commit()?;
     Ok(())
 }

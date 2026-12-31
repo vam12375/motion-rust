@@ -16,6 +16,8 @@ pub const JOB_STATUSES: &[&str] = &[
 #[serde(rename_all = "camelCase")]
 pub struct Job {
     pub id: String,
+    pub source_job_id: Option<String>,
+    pub can_retry: bool,
     pub project_id: String,
     pub batch_id: Option<String>,
     pub shot_id: Option<String>,

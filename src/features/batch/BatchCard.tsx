@@ -22,11 +22,13 @@ export function BatchCard({
     { key: "成功", value: counts.succeeded, color: "bg-success" },
     { key: "进行中", value: counts.active, color: "bg-accent" },
     { key: "排队", value: counts.queued, color: "bg-line-strong" },
-    { key: "失败或待确认", value: counts.failed, color: "bg-danger" },
+    { key: "失败", value: counts.failed, color: "bg-danger" },
+    { key: "待确认", value: counts.unknown, color: "bg-cool" },
     { key: "取消", value: counts.canceled, color: "bg-fg-subtle" },
   ];
   const busy = counts.active + counts.queued > 0;
-  const status = busy
+  const protectedBatch = busy || counts.unknown > 0;
+  const status = protectedBatch
     ? batch.status
     : counts.failed
       ? "failed"
@@ -78,9 +80,9 @@ export function BatchCard({
         <Button size="sm" onClick={onOpenJobs}>
           <JobsIcon className="size-3.5" /> 查看任务
         </Button>
-        {counts.failed + counts.canceled > 0 && (
+        {counts.retryable > 0 && (
           <Button variant="ghost" size="sm" onClick={onRetry}>
-            <RefreshIcon className="size-3.5" /> 重试
+            <RefreshIcon className="size-3.5" /> 恢复（{counts.retryable}）
           </Button>
         )}
         {busy && (
@@ -91,7 +93,8 @@ export function BatchCard({
         <button
           type="button"
           aria-label="删除批次"
-          title="删除批次"
+          disabled={protectedBatch}
+          title={protectedBatch ? "请先处理进行中和待确认的任务" : "删除批次"}
           onClick={onDelete}
           className="icon-button ml-auto hover:bg-danger/10 hover:text-danger"
         >

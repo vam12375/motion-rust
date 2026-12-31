@@ -551,6 +551,11 @@ export function StoryboardPage() {
         <p className="mt-3 text-xs leading-5 text-fg-muted">
           调用模型可能产生费用。任务完成后，视频会自动加入素材库。
         </p>
+        {batchOpen && board.shots.some((shot) => selected.has(shot.id) && shot.status === "unknown") && (
+          <p className="mt-3 text-xs leading-5 text-danger" role="alert">
+            所选镜头中有待确认的任务。创建新批次可能再次计费，建议先到任务中心核对结果。
+          </p>
+        )}
         {batchError && (
           <div className="mt-3">
             <Feedback message={batchError} />

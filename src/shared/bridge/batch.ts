@@ -58,6 +58,8 @@ export interface BatchCounts {
   succeeded: number;
   failed: number;
   canceled: number;
+  unknown: number;
+  retryable: number;
 }
 
 export interface BatchSummary extends Batch {

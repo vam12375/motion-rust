@@ -130,6 +130,8 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         commands::jobs::job_detail,
         commands::jobs::job_cancel,
         commands::jobs::job_retry,
+        commands::jobs::job_regenerate,
+        commands::jobs::job_reconcile,
         commands::jobs::queue_pause,
         commands::jobs::queue_status,
         commands::assets::assets_list,

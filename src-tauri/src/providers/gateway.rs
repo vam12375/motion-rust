@@ -20,7 +20,7 @@ use crate::error::{AppError, AppResult};
 use crate::providers::catalog::GatewayProvider;
 use crate::providers::types::{
     GenerationRequest, ModelCapability, PollResult, ProviderContext, ProviderFailure, ProviderInfo,
-    VideoProvider,
+    VideoProvider, valid_remote_task_id,
 };
 use crate::util::new_id;
 
@@ -253,12 +253,16 @@ fn endpoint(base_url: &str, path: &str) -> String {
 
 /* ------------------------------ HTTP 工具 ------------------------------ */
 
-fn http_client(timeout: Duration) -> AppResult<reqwest::Client> {
+fn http_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         // 禁止自动转交 x-api-key 和生成参数给其他主机。
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
+}
+
+fn http_client(timeout: Duration) -> AppResult<reqwest::Client> {
+    http_client_builder(timeout)
         .build()
         .map_err(|err| AppError::Internal(format!("HTTP 客户端初始化失败：{err}")))
 }
@@ -1299,15 +1303,85 @@ fn video_create_url(config: &GatewayConfig, happywan: bool) -> String {
     }
 }
 
-fn video_query_url(config: &GatewayConfig, happywan: bool, task_id: &str) -> String {
-    if happywan {
+fn video_query_url(
+    config: &GatewayConfig,
+    happywan: bool,
+    task_id: &str,
+) -> Result<String, ProviderFailure> {
+    if !valid_remote_task_id(task_id) {
+        return Err(ProviderFailure::new(
+            "input",
+            "远端任务 ID 无效，请核对后重试",
+        ));
+    }
+    Ok(if happywan {
         endpoint(&config.base_url, &format!("api/v1/tasks/{task_id}"))
     } else {
         endpoint(
             &config.base_url,
             &format!("api/v3/contents/generations/tasks/{task_id}"),
         )
+    })
+}
+
+fn video_submit_failure(err: reqwest::Error) -> ProviderFailure {
+    if err.is_builder() {
+        return ProviderFailure::new(
+            "input",
+            format!("构建视频提交请求失败：{}", err.without_url()),
+        );
     }
+    let before_send = err.is_connect();
+    let mut failure = network_failure("提交视频任务", err);
+    failure.submission_uncertain = !before_send;
+    failure
+}
+
+fn video_submission_id(value: &Value) -> Option<&str> {
+    // 中转站可能同时返回外层请求 ID 和内部任务 ID，优先取明确的任务字段。
+    [
+        "/task_id",
+        "/output/task_id",
+        "/data/task_id",
+        "/id",
+        "/data/id",
+    ]
+    .into_iter()
+    .filter_map(|path| value.pointer(path)?.as_str())
+    .map(str::trim)
+    .find(|id| !id.is_empty())
+}
+
+fn parse_video_submission(
+    status: reqwest::StatusCode,
+    text: &str,
+    api_key: &str,
+) -> Result<String, ProviderFailure> {
+    let parsed = serde_json::from_str::<Value>(text);
+    if !status.is_success() {
+        let mut failure = failure_for_status(status.as_u16(), text, Some(api_key));
+        // 错误文案仅供诊断。若报错时仍返回了任务标识，先核对再决定是否重发。
+        failure.submission_uncertain = parsed.as_ref().ok().and_then(video_submission_id).is_some()
+            || !matches!(
+                status.as_u16(),
+                400 | 401 | 403 | 404 | 405 | 413 | 415 | 422 | 429
+            );
+        failure.retryable &=
+            !failure.submission_uncertain && status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+        return Err(failure);
+    }
+    let value = parsed.map_err(|err| {
+        ProviderFailure::new("provider_unknown", format!("视频提交响应无效：{err}"))
+    })?;
+    video_submission_id(&value)
+        .filter(|id| valid_remote_task_id(id))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ProviderFailure::new(
+                "provider_unknown",
+                "视频接口未返回有效的远端任务 ID，请核对受理记录",
+            )
+        })
 }
 
 fn build_video_submit_body(
@@ -1432,8 +1506,13 @@ impl VideoProvider for GatewayProvider {
         } else if request.params["referenceAssetId"].is_string() {
             return Err(ProviderFailure::new("input", "首帧图片无法加载"));
         }
-        let client = http_client(Duration::from_secs(60))
-            .map_err(|err| ProviderFailure::new("provider_unknown", err.to_string()))?;
+        // 创建请求的每次尝试都由队列记录并决定是否重发。
+        let client = http_client_builder(Duration::from_secs(60))
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|err| {
+                ProviderFailure::new("input", format!("HTTP 客户端初始化失败：{err}"))
+            })?;
         let url = video_create_url(&self.config, happywan);
         let mut builder = client
             .post(&url)
@@ -1446,30 +1525,13 @@ impl VideoProvider for GatewayProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|err| network_failure("提交视频任务", err))?;
+            .map_err(video_submit_failure)?;
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(failure_for_status(status.as_u16(), &text, Some(api_key)));
-        }
-        let value: Value = serde_json::from_str(&text).map_err(|err| {
-            ProviderFailure::new("provider_unknown", format!("视频提交响应无效：{err}"))
-        })?;
-        let task_id = value
-            .get("id")
-            .or_else(|| value.get("task_id"))
-            .or_else(|| value.pointer("/output/task_id"))
-            .or_else(|| value.pointer("/data/id"))
-            .or_else(|| value.pointer("/data/task_id"))
-            .and_then(Value::as_str)
-            .filter(|id| !id.trim().is_empty())
-            .ok_or_else(|| {
-                ProviderFailure::new(
-                    "provider_unknown",
-                    "视频接口未返回 task id，请检查视频接口类型",
-                )
-            })?;
-        Ok(task_id.to_string())
+        let text = response
+            .text()
+            .await
+            .map_err(|err| network_failure("读取视频提交响应", err))?;
+        parse_video_submission(status, &text, api_key)
     }
 
     async fn poll(
@@ -1487,7 +1549,7 @@ impl VideoProvider for GatewayProvider {
         );
         let client = http_client(Duration::from_secs(30))
             .map_err(|err| ProviderFailure::new("provider_unknown", err.to_string()))?;
-        let url = video_query_url(&self.config, happywan, remote_id);
+        let url = video_query_url(&self.config, happywan, remote_id)?;
         let response = client
             .get(&url)
             .bearer_auth(api_key)
@@ -1570,7 +1632,7 @@ impl VideoProvider for GatewayProvider {
         }
 
         // 1) 查询任务结果，优先使用平台返回的直接视频链接。
-        let query_url = video_query_url(&self.config, happywan, remote_id);
+        let query_url = video_query_url(&self.config, happywan, remote_id)?;
         if let Ok(response) = client.get(&query_url).bearer_auth(api_key).send().await {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
@@ -1728,6 +1790,90 @@ mod tests {
             extract_video_url(&happywan_done).as_deref(),
             Some("https://cdn.example.com/hw.mp4")
         );
+    }
+
+    #[test]
+    fn video_submission_before_send_distinguishes_invalid_and_unreachable() {
+        tauri::async_runtime::block_on(async {
+            let client = http_client_builder(Duration::from_secs(2))
+                .no_proxy()
+                .build()
+                .unwrap();
+            let invalid = client.post("invalid").send().await.unwrap_err();
+            let invalid = video_submit_failure(invalid);
+            assert!(!invalid.retryable && !invalid.submission_uncertain);
+
+            // 回环地址的保留端口无法建立连接，POST 一定尚未送达。
+            let unreachable = client.post("http://127.0.0.1:0").send().await.unwrap_err();
+            let unreachable = video_submit_failure(unreachable);
+            assert!(unreachable.retryable && !unreachable.submission_uncertain);
+        });
+    }
+
+    #[test]
+    fn video_submission_requires_unambiguous_rejection_before_retry() {
+        use reqwest::StatusCode;
+
+        let failure = |status, body| parse_video_submission(status, body, "test-key").unwrap_err();
+        let limited = failure(StatusCode::TOO_MANY_REQUESTS, "");
+        assert!(limited.retryable && !limited.submission_uncertain);
+        let conflict = failure(StatusCode::TOO_MANY_REQUESTS, r#"{"task_id":"task-1"}"#);
+        assert!(conflict.submission_uncertain && !conflict.retryable);
+        let invalid = failure(StatusCode::BAD_REQUEST, "");
+        assert!(!invalid.retryable && !invalid.submission_uncertain);
+
+        // 代理可能在上游已接单后才报错，错误文案不能作为未接单的依据。
+        for status in [
+            StatusCode::TEMPORARY_REDIRECT,
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::CONFLICT,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            let error = failure(status, r#"{"message":"rate limit"}"#);
+            assert!(error.submission_uncertain, "{status}");
+        }
+        assert!(ProviderFailure::new("network", "提交超时").submission_uncertain);
+    }
+
+    #[test]
+    fn video_task_id_is_a_single_path_segment() {
+        let config = GatewayConfig::default();
+        for id in [
+            "", ".", "..", "a/b", "a%2fb", "x?query", "x#part", "x y", "x\ny",
+        ] {
+            assert!(video_query_url(&config, false, id).is_err(), "{id}");
+            assert!(video_query_url(&config, true, id).is_err(), "{id}");
+            let body = json!({"id":id}).to_string();
+            let err = parse_video_submission(reqwest::StatusCode::OK, &body, "key").unwrap_err();
+            assert!(err.submission_uncertain);
+        }
+        assert!(valid_remote_task_id(&"a".repeat(512)));
+        assert!(!valid_remote_task_id(&"a".repeat(513)));
+        assert_eq!(
+            video_query_url(&config, true, "id-A:1~2.3_4").unwrap(),
+            "https://tokon.tech/api/v1/tasks/id-A:1~2.3_4"
+        );
+    }
+
+    #[test]
+    fn successful_video_submission_needs_a_usable_id() {
+        use reqwest::StatusCode;
+
+        for body in ["", "{", "{}", r#"{"id":" "}"#, r#"{"id":null}"#] {
+            let error = parse_video_submission(StatusCode::OK, body, "test-key").unwrap_err();
+            assert!(error.submission_uncertain, "{body}");
+        }
+        for body in [
+            r#"{"id":"task-1"}"#,
+            r#"{"id":null,"output":{"task_id":"task-1"}}"#,
+            r#"{"id":"request-id","output":{"task_id":"task-1"}}"#,
+            r#"{"id":" ","data":{"id":" task-1 "}}"#,
+        ] {
+            let id = parse_video_submission(StatusCode::ACCEPTED, body, "test-key").unwrap();
+            assert_eq!(id, "task-1");
+        }
     }
 
     #[test]

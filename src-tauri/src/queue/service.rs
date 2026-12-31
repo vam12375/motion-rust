@@ -12,7 +12,7 @@ use crate::error::{AppError, AppResult};
 use crate::providers::registry;
 use crate::providers::types::{GenerationRequest, PollResult, ProviderContext, ProviderFailure};
 use crate::queue::model::{Job, JobDetail, QueueStatus};
-use crate::queue::repository;
+use crate::queue::{output, repository};
 use crate::storage::db::Db;
 use crate::util::project_root;
 
@@ -156,37 +156,49 @@ impl QueueService {
     }
 
     pub async fn cancel_job(&self, job_id: String) -> AppResult<Job> {
-        let project_id = self
-            .db
-            .call({
-                let id = job_id.clone();
-                move |conn| repository::get_job(conn, &id).map(|job| job.project_id)
-            })
-            .await?;
         let job = self
             .db
-            .call({
-                let id = job_id.clone();
-                move |conn| repository::request_cancel(conn, &id)
-            })
+            .call(move |conn| repository::request_cancel(conn, &job_id))
             .await?;
-        self.notify_project(&project_id);
+        self.notify_project(&job.project_id);
         Ok(job)
     }
 
     pub async fn retry_job(&self, job_id: String) -> AppResult<Job> {
         let job = self
             .db
-            .call({
-                let id = job_id.clone();
-                move |conn| repository::reset_for_retry(conn, &id)
+            .call(move |conn| repository::reset_for_retry(conn, &job_id))
+            .await?;
+        self.notify_project(&job.project_id);
+        Ok(job)
+    }
+
+    pub async fn regenerate_job(&self, job_id: String) -> AppResult<Job> {
+        let job = self
+            .db
+            .call(move |conn| repository::regenerate(conn, &job_id))
+            .await?;
+        self.notify_project(&job.project_id);
+        Ok(job)
+    }
+
+    pub async fn reconcile_job(
+        &self,
+        job_id: String,
+        remote_task_id: Option<String>,
+        confirmed_not_accepted: bool,
+    ) -> AppResult<Job> {
+        let job = self
+            .db
+            .call(move |conn| {
+                repository::reconcile(
+                    conn,
+                    &job_id,
+                    remote_task_id.as_deref(),
+                    confirmed_not_accepted,
+                )
             })
             .await?;
-        if let Some(shot_id) = job.shot_id.clone() {
-            self.db
-                .call(move |conn| repository::update_shot_status(conn, &shot_id, "queued", None))
-                .await?;
-        }
         self.notify_project(&job.project_id);
         Ok(job)
     }
@@ -262,7 +274,13 @@ impl QueueService {
                     let asset_id = job.params["referenceAssetId"].as_str().map(str::to_string);
                     let job_id = job.id.clone();
                     move |conn| {
-                        if repository::get_job(conn, &job_id)?.status != "submitting" {
+                        let status = repository::get_job(conn, &job_id)?.status;
+                        if status == "cancel_requested" {
+                            // 尚未进入 provider.submit，可以安全结束。
+                            repository::mark_canceled(conn, &job_id)?;
+                            return Ok(None);
+                        }
+                        if status != "submitting" {
                             return Ok(None);
                         }
                         let root = project_root(conn, &pid)?;
@@ -276,9 +294,16 @@ impl QueueService {
                 .await
             {
                 Ok(Some(pair)) => pair,
-                Ok(None) => continue,
+                Ok(None) => {
+                    self.notify_project(&job.project_id);
+                    continue;
+                }
                 Err(err) => {
-                    self.fail_job(&job, "input", &err.to_string()).await?;
+                    self.handle_submit_failure(
+                        &job,
+                        ProviderFailure::new("input", err.to_string()),
+                    )
+                    .await;
                     continue;
                 }
             };
@@ -336,50 +361,45 @@ impl QueueService {
     }
 
     async fn handle_submit_failure(&self, job: &Job, failure: ProviderFailure) {
-        if failure.retryable {
-            let id = job.id.clone();
-            let failures = match self
-                .db
-                .call(move |conn| repository::increment_failures(conn, &id))
-                .await
-            {
-                Ok(count) => count,
-                Err(err) => {
-                    eprintln!("[queue] 记录失败次数出错：{err}");
-                    0
-                }
-            };
-            if failures < MAX_SUBMIT_ATTEMPTS {
-                let delay = backoff_ms(failures, 1500, 30_000);
-                let next_at = iso_after_ms(delay);
-                let id = job.id.clone();
-                let error_type = failure.error_type.clone();
-                let message = failure.message.clone();
-                if let Err(err) = self
-                    .db
-                    .call(move |conn| {
+        let id = job.id.clone();
+        let result = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                if failure.submission_uncertain {
+                    let message = format!(
+                        "{}。提交结果不确定，请先到服务商后台核对是否已受理。",
+                        failure.message
+                    );
+                    repository::mark_unknown(&tx, &id, &message)?;
+                } else if repository::get_job(&tx, &id)?.status == "cancel_requested" {
+                    repository::mark_canceled(&tx, &id)?;
+                } else if failure.retryable {
+                    let failures = repository::increment_failures(&tx, &id)?;
+                    if failures < MAX_SUBMIT_ATTEMPTS {
+                        let next = iso_after_ms(backoff_ms(failures, 1500, 30_000));
                         repository::requeue_after_failure(
-                            conn,
+                            &tx,
                             &id,
-                            &error_type,
-                            &message,
-                            &next_at,
-                        )
-                    })
-                    .await
-                {
-                    eprintln!("[queue] 重新入队失败：{err}");
+                            &failure.error_type,
+                            &failure.message,
+                            &next,
+                        )?;
+                    } else {
+                        let message = format!("提交连续失败 {failures} 次：{}", failure.message);
+                        repository::mark_failed(&tx, &id, &failure.error_type, &message)?;
+                    }
+                } else {
+                    repository::mark_failed(&tx, &id, &failure.error_type, &failure.message)?;
                 }
-                self.notify_project(&job.project_id);
-                return;
-            }
-            let message = format!("提交连续失败 {failures} 次：{}", failure.message);
-            let _ = self.fail_job(job, &failure.error_type, &message).await;
-            return;
-        }
-        let _ = self
-            .fail_job(job, &failure.error_type, &failure.message)
+                tx.commit()?;
+                Ok(())
+            })
             .await;
+        if let Err(err) = result {
+            eprintln!("[queue] 记录提交结果失败：{err}");
+        }
+        self.notify_project(&job.project_id);
     }
 
     async fn process_active(self: &Arc<Self>) -> AppResult<()> {
@@ -400,290 +420,234 @@ impl QueueService {
         Ok(())
     }
 
-    async fn handle_poll_failure(&self, job: &Job, failure: ProviderFailure) -> AppResult<()> {
+    async fn handle_remote_failure(
+        &self,
+        job: &Job,
+        failure: ProviderFailure,
+        downloading: bool,
+    ) -> AppResult<()> {
         if !failure.retryable {
-            self.fail_job(job, &failure.error_type, &failure.message)
-                .await?;
-            return Ok(());
+            return self
+                .fail_job(job, &failure.error_type, &failure.message)
+                .await;
         }
         let id = job.id.clone();
         let failures = self
             .db
-            .call(move |conn| repository::increment_failures(conn, &id))
+            .call(move |conn| {
+                let failures = repository::increment_failures(conn, &id)?;
+                if failures < MAX_POLL_RETRIES {
+                    if downloading {
+                        let next = iso_after_ms(backoff_ms(failures, 2000, 60_000));
+                        repository::mark_running_after_download_failure(conn, &id, &next)?;
+                    } else {
+                        let next = iso_after_ms(backoff_ms(failures, 1500, 60_000));
+                        repository::schedule_poll(conn, &id, &next)?;
+                    }
+                }
+                Ok(failures)
+            })
             .await?;
         if failures >= MAX_POLL_RETRIES {
-            let message = format!("轮询连续失败 {failures} 次：{}", failure.message);
+            let action = if downloading { "下载" } else { "轮询" };
+            let message = format!("{action}连续失败 {failures} 次：{}", failure.message);
             self.fail_job(job, &failure.error_type, &message).await?;
-            return Ok(());
+        } else if downloading {
+            self.notify_project(&job.project_id);
         }
-        let delay = backoff_ms(failures, 1500, 60_000);
-        let next_at = iso_after_ms(delay);
-        let id = job.id.clone();
-        self.db
-            .call(move |conn| repository::schedule_poll(conn, &id, &next_at))
-            .await?;
         Ok(())
     }
 
     async fn process_job(&self, job: Job) -> AppResult<()> {
-        let Some(provider) = registry::get(&job.provider_id) else {
-            self.fail_job(
-                &job,
-                "provider_unknown",
-                "该供应商已删除或不可用，请重新选择供应商并创建任务",
-            )
-            .await?;
+        let Some(remote_id) = job.remote_task_id.as_deref() else {
+            let id = job.id.clone();
+            self.db
+                .call(move |conn| {
+                    repository::mark_unknown(
+                        conn,
+                        &id,
+                        "缺少远端任务标识，请先到服务商后台核对是否已受理。",
+                    )
+                })
+                .await?;
+            self.notify_project(&job.project_id);
             return Ok(());
         };
-
-        let root = self
-            .db
-            .call({
-                let pid = job.project_id.clone();
-                move |conn| project_root(conn, &pid)
-            })
-            .await?;
+        let pid = job.project_id.clone();
+        let root = self.db.call(move |conn| project_root(conn, &pid)).await?;
         let ctx = ProviderContext {
             job_id: job.id.clone(),
             project_id: job.project_id.clone(),
             project_root: root.clone(),
         };
-        let request = build_request(&job, root.clone());
-
         if job.status == "cancel_requested" {
-            if let Some(remote_id) = job.remote_task_id.clone() {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(15),
-                    provider.cancel(&ctx, &remote_id),
-                )
-                .await;
+            if let Some(provider) = registry::get(&job.provider_id) {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(15), provider.cancel(&ctx, remote_id))
+                        .await;
             }
-            let id = job.id.clone();
-            self.db
-                .call(move |conn| repository::mark_canceled(conn, &id))
-                .await?;
-            if let Some(shot_id) = job.shot_id.clone() {
-                self.db
-                    .call(move |conn| repository::update_shot_status(conn, &shot_id, "draft", None))
-                    .await?;
-            }
-            self.notify_project(&job.project_id);
-            return Ok(());
+            return self.finish_cancel(&job).await;
         }
 
-        let mut status = job.status.clone();
-
-        if status == "running" {
-            let Some(remote_id) = job.remote_task_id.clone() else {
-                let id = job.id.clone();
-                self.db
-                    .call(move |conn| {
-                        repository::mark_unknown(conn, &id, "缺少远端任务标识，状态未知，请重试")
-                    })
-                    .await?;
-                self.notify_project(&job.project_id);
-                return Ok(());
+        let relative = format!("assets/generated/{}.mp4", job.id);
+        let path = root.join(&relative);
+        // 本地可补登记时，即使供应商已移除或远端结果已过期也无需访问网络。
+        let cached = output::complete(&path, job.output_path.as_ref() == Some(&relative)).await;
+        let provider = registry::get(&job.provider_id);
+        let request = build_request(&job, root.clone());
+        if !cached {
+            let Some(provider) = &provider else {
+                return self
+                    .fail_job(
+                        &job,
+                        "provider_unknown",
+                        "该供应商已删除或不可用，请检查原连接",
+                    )
+                    .await;
             };
-
-            let polled = tokio::time::timeout(
-                Duration::from_secs(40),
-                provider.poll(&ctx, &remote_id, &request),
-            )
-            .await;
-            match polled {
-                Err(_) => {
-                    self.handle_poll_failure(&job, ProviderFailure::new("network", "查询任务超时"))
-                        .await?;
-                    return Ok(());
-                }
-                Ok(Err(failure)) => {
-                    self.handle_poll_failure(&job, failure).await?;
-                    return Ok(());
-                }
-                Ok(Ok(PollResult::Running { progress })) => {
-                    let interval = provider.info().poll_interval_ms.max(250);
-                    let next_at = iso_after_ms(interval);
-                    let id = job.id.clone();
-                    let should_emit = (progress - job.progress).abs() >= 0.04 || progress >= 0.9;
-                    self.db
-                        .call(move |conn| {
-                            if should_emit {
-                                repository::update_progress(conn, &id, progress)?;
-                            }
-                            repository::schedule_poll_ok(conn, &id, &next_at)?;
-                            Ok(())
-                        })
-                        .await?;
-                    if should_emit {
-                        self.notify_project(&job.project_id);
-                    }
-                    return Ok(());
-                }
-                Ok(Ok(PollResult::Failed {
-                    error_type,
-                    message,
-                })) => {
-                    self.fail_job(&job, &error_type, &message).await?;
-                    return Ok(());
-                }
-                Ok(Ok(PollResult::Canceled)) => {
-                    let id = job.id.clone();
-                    self.db
-                        .call(move |conn| repository::mark_canceled(conn, &id))
-                        .await?;
-                    self.notify_project(&job.project_id);
-                    return Ok(());
-                }
-                Ok(Ok(PollResult::Succeeded)) => {
-                    let id = job.id.clone();
-                    let moved = self
-                        .db
-                        .call(move |conn| repository::mark_downloading(conn, &id))
-                        .await?;
-                    if !moved {
-                        // 轮询期间状态已被取消/改变，跳过下载。
+            if job.status == "running" {
+                let polled = tokio::time::timeout(
+                    Duration::from_secs(40),
+                    provider.poll(&ctx, remote_id, &request),
+                )
+                .await
+                .unwrap_or_else(|_| Err(ProviderFailure::new("network", "查询任务超时")));
+                match polled {
+                    Err(failure) => return self.handle_remote_failure(&job, failure, false).await,
+                    Ok(PollResult::Running { progress }) => {
+                        let next_at = iso_after_ms(provider.info().poll_interval_ms.max(250));
+                        let id = job.id.clone();
+                        let should_emit =
+                            (progress - job.progress).abs() >= 0.04 || progress >= 0.9;
+                        self.db
+                            .call(move |conn| {
+                                if should_emit {
+                                    repository::update_progress(conn, &id, progress)?;
+                                }
+                                repository::schedule_poll_ok(conn, &id, &next_at)
+                            })
+                            .await?;
+                        if should_emit {
+                            self.notify_project(&job.project_id);
+                        }
                         return Ok(());
                     }
-                    self.notify_project(&job.project_id);
-                    status = "downloading".to_string();
+                    Ok(PollResult::Failed {
+                        error_type,
+                        message,
+                    }) => {
+                        return self.fail_job(&job, &error_type, &message).await;
+                    }
+                    Ok(PollResult::Canceled) => return self.finish_cancel(&job).await,
+                    Ok(PollResult::Succeeded) => {}
                 }
             }
         }
-
-        if status == "downloading" {
-            let relative_output = format!("assets/generated/{}.mp4", job.id);
-            let output_path = root.join(&relative_output);
-            if let Some(parent) = output_path.parent() {
-                std::fs::create_dir_all(parent)?;
+        if job.status == "running" {
+            let id = job.id.clone();
+            if !self
+                .db
+                .call(move |conn| repository::mark_downloading(conn, &id))
+                .await?
+            {
+                // 轮询期间已被取消。
+                return Ok(());
             }
-            let remote_id = job.remote_task_id.clone().unwrap_or_default();
-
-            let downloaded = tokio::time::timeout(
-                Duration::from_secs(900),
-                provider.download(&ctx, &remote_id, &request, &output_path),
-            )
-            .await;
-            let download_result = match downloaded {
-                Err(_) => Err(ProviderFailure::new("network", "下载结果超时")),
-                Ok(result) => result,
-            };
-
-            match download_result {
-                Ok(()) => {
-                    let pid = job.project_id.clone();
-                    let jid = job.id.clone();
-                    let rel = relative_output.clone();
-                    let root_for_asset = root.clone();
-                    let prepared = tauri::async_runtime::spawn_blocking(move || {
-                        assets_service::prepare_generated(&root_for_asset, &pid, &jid, &rel)
-                    })
-                    .await;
-                    // 在同一事务内登记素材、完成任务和回填。取消抢先发生时不留下悬空的素材行。
-                    let asset_result = match prepared {
-                        Ok(Ok(row)) => {
-                            let db_root = root.clone();
-                            let id = job.id.clone();
-                            let rel = relative_output.clone();
-                            let canvas_node = job.canvas_node_id.clone();
-                            let shot = job.shot_id.clone();
-                            self.db
-                                .call(move |conn| {
-                                    let tx = conn.transaction()?;
-                                    let asset =
-                                        assets_service::insert_prepared_row(&tx, &db_root, row)?;
-                                    if !repository::mark_succeeded(&tx, &id, &rel, &asset.id)? {
-                                        return Ok(None);
-                                    }
-                                    let attached = if let Some(node) = canvas_node {
-                                        crate::canvas::service::attach_asset(
-                                            &tx,
-                                            &asset.project_id,
-                                            &node,
-                                            &asset.id,
-                                            &asset.name,
-                                        )?
-                                    } else {
-                                        false
-                                    };
-                                    if let Some(shot) = shot {
-                                        repository::update_shot_status(
-                                            &tx,
-                                            &shot,
-                                            "done",
-                                            Some(&asset.id),
-                                        )?;
-                                    }
-                                    tx.commit()?;
-                                    Ok(Some((asset, attached)))
-                                })
-                                .await
-                        }
-                        Ok(Err(err)) => Err(err),
-                        Err(err) => Err(AppError::Internal(format!("素材登记线程失败：{err}"))),
-                    };
-
-                    match asset_result {
-                        Ok(None) => {
-                            let _ = std::fs::remove_file(&output_path);
-                            self.notify_project(&job.project_id);
-                        }
-                        Ok(Some((asset, attached))) => {
-                            if attached {
-                                self.emit_event(
-                                    "canvas-changed",
-                                    json!({
-                                        "projectId": job.project_id,
-                                        "nodeId": job.canvas_node_id,
-                                        "assetId": asset.id,
-                                        "name": asset.name,
-                                    }),
-                                );
-                            }
-                            self.emit_event(
-                                "assets-changed",
-                                json!({ "projectId": job.project_id }),
-                            );
-                            self.notify_project(&job.project_id);
-                        }
-                        Err(err) => {
-                            self.fail_job(&job, "provider_unknown", &err.to_string())
-                                .await?;
-                        }
-                    }
-                }
-                Err(failure) => {
-                    if failure.retryable {
-                        // 下载失败按可重试处理：回到 running 等待下一轮重新轮询→下载。
-                        let id = job.id.clone();
-                        let failures = self
-                            .db
-                            .call(move |conn| repository::increment_failures(conn, &id))
-                            .await?;
-                        if failures >= MAX_POLL_RETRIES {
-                            let message =
-                                format!("下载连续失败 {failures} 次：{}", failure.message);
-                            self.fail_job(&job, &failure.error_type, &message).await?;
-                        } else {
-                            let delay = backoff_ms(failures, 2000, 60_000);
-                            let next_at = iso_after_ms(delay);
-                            let id = job.id.clone();
-                            self.db
-                                .call(move |conn| {
-                                    repository::mark_running_after_download_failure(
-                                        conn, &id, &next_at,
-                                    )
-                                })
-                                .await?;
-                            self.notify_project(&job.project_id);
-                        }
-                    } else {
-                        self.fail_job(&job, &failure.error_type, &failure.message)
-                            .await?;
-                    }
-                }
-            }
+            self.notify_project(&job.project_id);
         }
+        if !cached
+            && let Some(provider) = provider
+            && let Err(failure) =
+                output::download(provider.as_ref(), &ctx, remote_id, &request, &path).await
+        {
+            return self.handle_remote_failure(&job, failure, true).await;
+        }
+        if let Err(err) = self.register_output(&job, root, relative).await {
+            self.fail_job(&job, "storage", &format!("视频已下载，素材登记失败：{err}"))
+                .await?;
+        }
+        Ok(())
+    }
 
+    async fn finish_cancel(&self, job: &Job) -> AppResult<()> {
+        let id = job.id.clone();
+        self.db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                repository::mark_canceled(&tx, &id)?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+        self.notify_project(&job.project_id);
+        Ok(())
+    }
+
+    async fn register_output(&self, job: &Job, root: PathBuf, relative: String) -> AppResult<()> {
+        let id = job.id.clone();
+        let rel = relative.clone();
+        if !self
+            .db
+            .call(move |conn| repository::record_download(conn, &id, &rel))
+            .await?
+        {
+            return Ok(());
+        }
+        let pid = job.project_id.clone();
+        let jid = job.id.clone();
+        let rel = relative.clone();
+        let root_for_asset = root.clone();
+        let row = tauri::async_runtime::spawn_blocking(move || {
+            assets_service::prepare_generated(&root_for_asset, &pid, &jid, &rel)
+        })
+        .await
+        .map_err(|err| AppError::Internal(format!("素材登记线程失败：{err}")))??;
+
+        // 素材、任务和回填在同一事务中完成。取消抢先发生时回滚，保留完整文件供恢复。
+        let id = job.id.clone();
+        let canvas_node = job.canvas_node_id.clone();
+        let shot = job.shot_id.clone();
+        let result = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let asset = assets_service::insert_prepared_row(&tx, &root, row)?;
+                if !repository::mark_succeeded(&tx, &id, &relative, &asset.id)? {
+                    return Ok(None);
+                }
+                let attached = if let Some(node) = canvas_node {
+                    crate::canvas::service::attach_asset(
+                        &tx,
+                        &asset.project_id,
+                        &node,
+                        &asset.id,
+                        &asset.name,
+                    )?
+                } else {
+                    false
+                };
+                if let Some(shot) = shot {
+                    repository::update_shot_status(&tx, &shot, "done", Some(&asset.id))?;
+                }
+                tx.commit()?;
+                Ok(Some((asset, attached)))
+            })
+            .await?;
+        if let Some((asset, attached)) = result {
+            if attached {
+                self.emit_event(
+                    "canvas-changed",
+                    json!({
+                        "projectId": job.project_id,
+                        "nodeId": job.canvas_node_id,
+                        "assetId": asset.id,
+                        "name": asset.name,
+                    }),
+                );
+            }
+            self.emit_event("assets-changed", json!({ "projectId": job.project_id }));
+            self.notify_project(&job.project_id);
+        }
         Ok(())
     }
 
@@ -691,21 +655,14 @@ impl QueueService {
         let id = job.id.clone();
         let error_type = error_type.to_string();
         let message = message.to_string();
-        let submitting = job.status == "submitting";
-        let changed = self
-            .db
+        self.db
             .call(move |conn| {
-                if submitting && repository::get_job(conn, &id)?.status != "submitting" {
-                    return Ok(false);
-                }
-                repository::mark_failed(conn, &id, &error_type, &message)
+                let tx = conn.transaction()?;
+                repository::mark_failed(&tx, &id, &error_type, &message)?;
+                tx.commit()?;
+                Ok(())
             })
             .await?;
-        if changed && let Some(shot_id) = job.shot_id.clone() {
-            self.db
-                .call(move |conn| repository::update_shot_status(conn, &shot_id, "failed", None))
-                .await?;
-        }
         self.notify_project(&job.project_id);
         Ok(())
     }
@@ -803,10 +760,40 @@ mod tests {
             let after = repository::get_job(conn, &created.id)?;
             assert_eq!(after.status, "unknown");
             assert_eq!(after.error_type.as_deref(), Some("provider_unknown"));
+            assert!(repository::reset_for_retry(conn, &created.id).is_err());
+            assert_eq!(
+                repository::request_cancel(conn, &created.id)?.status,
+                "unknown"
+            );
+            let attempts = repository::list_attempts(conn, &created.id)?;
+            assert_eq!(attempts[0].status, "unknown");
+            assert!(attempts[0].finished_at.is_some());
             Ok(())
         })
         .unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovering_a_remote_job_never_queues_another_submission() {
+        let (db, project_id, root) = setup();
+        let job = new_job(&project_id, "已受理");
+        db.with_conn(|conn| {
+            repository::insert_job(conn, &job)?;
+            repository::mark_submitting(conn, &job.id)?;
+            repository::mark_running(conn, &job.id, "remote-1")?;
+            repository::mark_failed(conn, &job.id, "network", "查询失败")?;
+            let recovered = repository::reset_for_retry(conn, &job.id)?;
+            assert_eq!(recovered.remote_task_id.as_deref(), Some("remote-1"));
+            assert_eq!(recovered.status, "running");
+            assert_eq!(repository::mark_submitting(conn, &job.id)?, 0);
+            let attempts = repository::list_attempts(conn, &job.id)?;
+            assert_eq!(attempts[0].error_message.as_deref(), Some("查询失败"));
+            assert_eq!(attempts[1].provider_job_id.as_deref(), Some("remote-1"));
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     async fn wait_for_status(db: &Db, job_id: &str, expected: &[&str], timeout_ms: u64) -> Job {
@@ -983,12 +970,10 @@ mod tests {
             .unwrap();
         db.with_conn(|conn| {
             repository::mark_submitting(conn, &created.id)?;
-            // 提交阶段被取消
-            let canceled = repository::request_cancel(conn, &created.id)?;
-            assert_eq!(canceled.status, "canceled");
-            // 迟到的提交结果不能把任务覆盖回 running
-            let moved = repository::mark_running(conn, &created.id, "remote-1")?;
-            assert!(!moved);
+            let pending = repository::request_cancel(conn, &created.id)?;
+            assert_eq!(pending.status, "cancel_requested");
+            // 迟到的结果不能恢复运行，但必须保留查询凭据。
+            assert!(repository::mark_running(conn, &created.id, "remote-1")?);
             repository::requeue_after_failure(
                 conn,
                 &created.id,
@@ -998,7 +983,13 @@ mod tests {
             )?;
             assert_eq!(repository::mark_submitting(conn, &created.id)?, 0);
             let after = repository::get_job(conn, &created.id)?;
-            assert_eq!(after.status, "canceled");
+            assert_eq!(after.status, "cancel_requested");
+            assert_eq!(after.remote_task_id.as_deref(), Some("remote-1"));
+            repository::mark_canceled(conn, &created.id)?;
+            assert_eq!(
+                repository::reset_for_retry(conn, &created.id)?.status,
+                "running"
+            );
             Ok(())
         })
         .unwrap();

@@ -129,13 +129,13 @@ pub fn delete(conn: &Connection, projects_root: &Path, id: &str) -> AppResult<()
     let project = repository::get(conn, id)?;
 
     let active_jobs: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM generation_jobs WHERE project_id = ?1 AND status IN ('queued','submitting','running','downloading','cancel_requested')",
+        "SELECT COUNT(*) FROM generation_jobs WHERE project_id = ?1 AND status IN ('queued','submitting','running','downloading','cancel_requested','unknown')",
         params![id],
         |row| row.get(0),
     )?;
     if active_jobs > 0 {
         return Err(crate::error::AppError::Validation(format!(
-            "该项目仍有 {active_jobs} 个排队或运行中的生成任务，请先暂停派发、取消任务或等待完成后再删除"
+            "该项目仍有 {active_jobs} 个未完成或待确认的生成任务，请先在任务中心处理后再删除"
         )));
     }
 
@@ -268,6 +268,9 @@ mod tests {
             assert!(err.to_string().contains("生成任务"));
             assert!(Path::new(&created.root_dir).is_dir());
 
+            conn.execute("UPDATE generation_jobs SET status = 'unknown' WHERE id = 'job-1'", [])?;
+            assert!(delete(conn, &root, &created.id).is_err());
+            assert!(Path::new(&created.root_dir).is_dir());
             conn.execute("UPDATE generation_jobs SET status = 'succeeded' WHERE id = 'job-1'", [])?;
             delete(conn, &root, &created.id)?;
             Ok(())
