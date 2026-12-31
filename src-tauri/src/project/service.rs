@@ -44,6 +44,7 @@ pub fn create(
         root_dir: root_dir.to_string_lossy().into_owned(),
         created_at: now.clone(),
         updated_at: now,
+        cover_asset_id: None,
     };
 
     if let Err(err) = repository::insert(conn, &project) {
@@ -125,6 +126,15 @@ mod tests {
             let listed = list(conn)?;
             assert_eq!(listed.len(), 1);
             assert_eq!(listed[0].id, created.id);
+            assert_eq!(listed[0].cover_asset_id, None);
+            conn.execute(
+                "INSERT INTO assets (id, project_id, name, kind, relative_path, thumbnail_path, created_at, updated_at)
+                 VALUES ('a', ?1, 'a', 'image', 'a.png', 'a.jpg', '2026-01-01', '2026-01-01'),
+                        ('b', ?1, 'b', 'video', 'b.mp4', 'b.jpg', '2026-01-02', '2026-01-02'),
+                        ('c', ?1, 'c', 'audio', 'c.mp3', NULL, '2026-01-03', '2026-01-03')",
+                params![created.id],
+            )?;
+            assert_eq!(list(conn)?[0].cover_asset_id.as_deref(), Some("b"));
 
             let updated = update(
                 conn,

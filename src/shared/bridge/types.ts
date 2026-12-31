@@ -9,6 +9,7 @@ export interface Project {
   name: string;
   aspectRatio: string;
   rootDir: string;
+  coverAssetId?: string;
   createdAt: string;
   updatedAt: string;
 }

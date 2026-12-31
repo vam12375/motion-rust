@@ -1899,9 +1899,14 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
       };
     case "projects_list":
       return plain(
-        [...state.projects].sort(
-          (a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.name.localeCompare(b.name),
-        ),
+        [...state.projects]
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.name.localeCompare(b.name))
+          .map((project) => ({
+            ...project,
+            coverAssetId: state.assets[project.id]?.find(
+              (asset) => asset.kind !== "audio" && asset.thumbnailDataUrl,
+            )?.id,
+          })),
       );
     case "project_get": {
       return plain(requireProject(String(args.id)));

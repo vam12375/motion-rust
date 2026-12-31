@@ -13,14 +13,23 @@ fn row_to_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
         root_dir: row.get(3)?,
         created_at: row.get(4)?,
         updated_at: row.get(5)?,
+        cover_asset_id: None,
     })
 }
 
 pub fn list(conn: &Connection) -> AppResult<Vec<Project>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM projects ORDER BY updated_at DESC, name ASC"
+        "SELECT {COLUMNS},
+            (SELECT a.id FROM assets a WHERE a.project_id = projects.id
+             AND a.thumbnail_path IS NOT NULL AND a.kind IN ('video','image')
+             ORDER BY a.created_at DESC, a.rowid DESC LIMIT 1)
+         FROM projects ORDER BY updated_at DESC, name ASC"
     ))?;
-    let rows = stmt.query_map([], row_to_project)?;
+    let rows = stmt.query_map([], |row| {
+        let mut project = row_to_project(row)?;
+        project.cover_asset_id = row.get(6)?;
+        Ok(project)
+    })?;
 
     let mut projects = Vec::new();
     for row in rows {

@@ -14,6 +14,9 @@ pub struct Project {
     pub root_dir: String,
     pub created_at: String,
     pub updated_at: String,
+    /// 仅在项目列表中查询。按需读取缩略图，不随项目传输媒体内容。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_asset_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
