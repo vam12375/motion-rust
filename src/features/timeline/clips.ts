@@ -1,4 +1,5 @@
 import type { Asset } from "../../shared/bridge/assets";
+import { seconds } from "./editing";
 import type { TimelineClip } from "../../shared/bridge/timeline";
 
 export function clipId(): string {
@@ -10,23 +11,26 @@ export function clipId(): string {
 }
 
 /** 素材库快捷操作与时间线选材共用同一套追加规则。 */
-export function createMediaClip(asset: Asset, clips: TimelineClip[]): TimelineClip {
-  const track = asset.kind === "video" ? "video" : "audio";
-  const trackClips = clips.filter((clip) => clip.track === track);
+export function createMediaClip(asset: Asset, clips: TimelineClip[], videoLayer = 0): TimelineClip {
+  const track = asset.kind === "audio" ? "audio" : "video";
+  const layer = track === "video" ? videoLayer : 0;
+  const trackClips = clips.filter((clip) => clip.track === track && (clip.videoLayer ?? 0) === layer);
+  const duration = asset.kind !== "image" && asset.mediaInfo.duration > 0
+    ? Math.max(0.1, Math.min(60, seconds(asset.mediaInfo.duration)))
+    : 5;
   return {
     id: clipId(),
     projectId: asset.projectId,
     assetId: asset.id,
     track,
-    startTime: trackClips.reduce(
+    videoLayer: layer,
+    startTime: seconds(trackClips.reduce(
       (max, clip) => Math.max(max, clip.startTime + clip.duration), 0,
-    ),
-    duration: asset.mediaInfo.duration > 0
-      ? Math.max(0.5, Math.min(60, asset.mediaInfo.duration))
-      : 5,
+    )),
+    duration,
     trimStart: 0,
     transition: "none",
-    transitionDuration: 0.5,
+    transitionDuration: Math.min(0.5, duration),
     textContent: null,
     label: asset.name,
     orderIndex: trackClips.length,

@@ -6,8 +6,8 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { convertFileSrc } from "../../shared/bridge/runtime";
 import { useAppStore } from "../../app/store";
+import { usePageCommands } from "../../app/pageCommands";
 import { assetsApi, type Asset } from "../../shared/bridge/assets";
 import {
   onExportProgress,
@@ -22,7 +22,11 @@ import { AssetThumbnail } from "../../shared/ui/AssetThumbnail";
 import { Button } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
 import { SearchInput } from "../../shared/ui/LibraryControls";
-import { MediaPreview } from "../assets/MediaPreview";
+import { VIDEO_TRACK_OPTIONS, dragClip, dragKeyframe, seconds, trimClip, type Curve, type DragTarget } from "./editing";
+import { Select } from "../../shared/ui/Select";
+import { useTimelineHistory } from "./useTimelineHistory";
+import { usePlayback } from "./usePlayback";
+import { TimelinePreview } from "./TimelinePreview";
 import { clipId, createMediaClip } from "./clips";
 import { ClipInspector } from "./ClipInspector";
 import { ExportDialog } from "./ExportDialog";
@@ -34,7 +38,6 @@ import {
   CheckIcon,
   JobsIcon,
   AssetsIcon,
-  FrameIcon,
   PlusIcon,
   ScissorsIcon,
   TrashIcon,
@@ -43,8 +46,17 @@ import {
 } from "../../shared/ui/icons";
 import { StatusBadge } from "../../shared/ui/StatusBadge";
 
-function round1(value: number): number {
-  return Math.round(value * 10) / 10;
+function UndoIcon({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"
+      strokeLinejoin="round" className={className} aria-hidden="true">
+      <path d="m9 5-6 6 6 6M3 11h12a6 6 0 0 1 6 6v2" />
+    </svg>
+  );
+}
+
+function RedoIcon({ className }: { className?: string }) {
+  return <UndoIcon className={(className ?? "") + " -scale-x-100"} />;
 }
 
 export function TimelinePage() {
@@ -61,11 +73,15 @@ export function TimelinePage() {
   const [assets, setAssets] = useState<Asset[]>([]);
   const [exports, setExports] = useState<ExportRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [playhead, setPlayhead] = useState(0);
+  const [videoCurve, setVideoCurve] = useState<Curve>("opacityKeyframes");
+  const [snapping, setSnapping] = useState(true);
+  const [dragLayer, setDragLayer] = useState(0);
+  const [guide, setGuide] = useState<number | null>(null);
   const [pps, setPps] = useState(64);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "failed">("idle");
+  const [pickerLayer, setPickerLayer] = useState(0);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -83,8 +99,28 @@ export function TimelinePage() {
   const ppsRef = useRef(pps);
   ppsRef.current = pps;
   const saveTimerRef = useRef<number | null>(null);
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const persisted = useRef<TimelineClip[] | null>(null);
+  const dragCleanup = useRef<(() => void) | null>(null);
+  const duration = useMemo(() => clips.reduce((max, clip) => Math.max(max, seconds(clip.startTime + clip.duration)), 0), [clips]);
+  const { playhead, playing, muted, setMuted, seek, toggle, pause } = usePlayback(
+    duration, loading || pickerOpen || historyOpen || exportOpen,
+  );
+
+  const saveSnapshot = useCallback(async (snapshot: TimelineClip[]) => {
+    setSaveState("saving");
+    setError(null);
+    try {
+      await timelineApi.save(projectId, { settings: settingsRef.current, clips: snapshot });
+      if (clipsRef.current === snapshot) setSaveState("saved");
+      return null;
+    } catch (err) {
+      const message = errorMessage(err);
+      if (clipsRef.current === snapshot) {
+        setSaveState("failed");
+        setError(message);
+      }
+      return message;
+    }
+  }, [projectId]);
 
   const scheduleSave = useCallback(
     (nextClips: TimelineClip[]) => {
@@ -92,38 +128,33 @@ export function TimelinePage() {
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = window.setTimeout(() => {
         saveTimerRef.current = null;
-        timelineApi
-          .save(projectId, { settings: settingsRef.current, clips: nextClips })
-          .then(() => {
-            persisted.current = nextClips;
-            if (clipsRef.current === nextClips) setSaveState("saved");
-          })
-          .catch((err) => {
-            if (clipsRef.current !== nextClips) return;
-            setSaveState("idle");
-            setError(errorMessage(err));
-          });
+        void saveSnapshot(nextClips);
       }, 450);
     },
-    [projectId],
+    [saveSnapshot],
   );
 
-  const mutateClips = useCallback(
-    (updater: (prev: TimelineClip[]) => TimelineClip[]) => {
-      // 裁短片段后同步限制转场长度，防止边界值导致整条时间线无法保存。
-      const next = updater(clipsRef.current).map((clip) =>
-        clip.transitionDuration > clip.duration
-          ? { ...clip, transitionDuration: clip.duration }
-          : clip,
-      );
-      clipsRef.current = next;
-      setClips(next);
-      setError(null);
-      scheduleSave(next);
-    },
-    [scheduleSave],
-  );
+  const applyClips = (next: TimelineClip[]) => {
+    clipsRef.current = next;
+    setClips(next);
+    setError(null);
+    scheduleSave(next);
+  };
+  const history = useTimelineHistory({ clips, selectedId, playhead }, (snapshot) => {
+    dragCleanup.current?.();
+    setSelectedId(snapshot.selectedId);
+    seek(snapshot.playhead);
+    applyClips(snapshot.clips);
+  });
+  const mutateClips = (updater: (prev: TimelineClip[]) => TimelineClip[], group?: symbol | null) => {
+    const next = updater(clipsRef.current).map((clip) =>
+      clip.transitionDuration > clip.duration ? { ...clip, transitionDuration: clip.duration } : clip,
+    );
+    history.record(group);
+    applyClips(next);
+  };
 
+  const { reset: resetHistory } = history;
   const reload = useCallback(async () => {
     if (!projectId) return;
     try {
@@ -132,8 +163,8 @@ export function TimelinePage() {
         assetsApi.list(projectId).catch(() => [] as Asset[]),
         timelineApi.exportsList(projectId).catch(() => [] as ExportRecord[]),
       ]);
+      resetHistory();
       clipsRef.current = loaded.clips;
-      persisted.current = loaded.clips;
       settingsRef.current = loaded.settings;
       setClips(loaded.clips);
       setSettings(loaded.settings);
@@ -145,17 +176,18 @@ export function TimelinePage() {
     } finally {
       setLoading(false);
     }
-  }, [projectId]);
+  }, [projectId, resetHistory]);
 
   useEffect(() => {
     setLoading(true);
     setSelectedId(null);
-    setPlayhead(0);
+    seek(0);
     void reload();
-  }, [reload]);
+  }, [reload, seek]);
 
   useEffect(() => {
     return () => {
+      dragCleanup.current?.();
       if (saveTimerRef.current) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
@@ -190,91 +222,76 @@ export function TimelinePage() {
     [clips, selectedId],
   );
 
-  const previewClip = useMemo(() => {
-    if (selectedClip?.track === "video" && selectedClip.assetAbsolutePath) {
-      return selectedClip;
-    }
-    return (
-      clips.find((clip) => clip.track === "video" && clip.assetAbsolutePath) ?? null
-    );
-  }, [clips, selectedClip]);
+  const activeCurve = selectedClip?.assetKind === "image" && videoCurve === "volumeKeyframes"
+    ? "opacityKeyframes" : videoCurve;
 
-  useEffect(() => {
-    const video = videoRef.current;
-    if (!video || !previewClip) return;
-    const target =
-      previewClip.trimStart +
-      Math.max(
-        0,
-        Math.min(previewClip.duration, playhead - previewClip.startTime),
-      );
-    if (Number.isFinite(target) && Math.abs(video.currentTime - target) > 0.08 && video.paused) {
-      try {
-        video.currentTime = target;
-      } catch {
-        // 忽略尚未加载完成的 seek 失败
-      }
-    }
-  }, [playhead, previewClip]);
-
-  const beginDrag = (
-    event: ReactPointerEvent,
-    clip: TimelineClip,
-    mode: "move" | "trim-start" | "trim-end",
-  ) => {
+  const beginDrag = (event: ReactPointerEvent, clip: TimelineClip, mode: DragTarget) => {
     event.stopPropagation();
     if (event.button !== 0) return;
     event.preventDefault();
+    // 先提交属性面板中尚未失焦的时长，再记录拖动起点。
+    event.currentTarget.closest("button")?.focus({ preventScroll: true });
+    const original = clipsRef.current.find((item) => item.id === clip.id) ?? clip;
+    pause();
     setSelectedId(clip.id);
+    dragCleanup.current?.();
     const startX = event.clientX;
-    const original = { ...clip };
-
+    const startY = event.clientY;
+    if (typeof mode === "object") {
+      const frame = original[mode.curve]?.[mode.keyframe];
+      if (!frame) return;
+      seek(seconds(original.startTime + frame.time));
+    }
+    const targets = [0, playhead];
+    for (const other of clipsRef.current) {
+      if (other.id !== clip.id) targets.push(other.startTime, other.startTime + other.duration);
+    }
+    const dragGroup = Symbol();
+    if (mode === "move") setDragLayer(clip.videoLayer ?? 0);
+    let dragging = false;
     const onMove = (moveEvent: PointerEvent) => {
-      const delta = (moveEvent.clientX - startX) / ppsRef.current;
-      mutateClips((prev) =>
-        prev.map((item) => {
-          if (item.id !== original.id) return item;
-          if (mode === "move") {
-            return { ...item, startTime: Math.max(0, round1(original.startTime + delta)) };
-          }
-          if (mode === "trim-end") {
-            return { ...item, duration: Math.min(3600, Math.max(0.2, round1(original.duration + delta))) };
-          }
-          // trim-start：保持片段结束时间不变，同时调整素材裁切起点
-          const desiredStart = Math.min(
-            original.startTime + original.duration - 0.2,
-            Math.max(0, original.startTime + original.duration - 3600, original.startTime + delta),
-          );
-          const appliedDelta = desiredStart - original.startTime;
-          const nextTrim = Math.max(0, round1(original.trimStart + appliedDelta));
-          const finalDelta = nextTrim - original.trimStart;
-          return {
-            ...item,
-            startTime: round1(original.startTime + finalDelta),
-            trimStart: nextTrim,
-            duration: Math.max(0.2, round1(original.duration - finalDelta)),
-          };
-        }),
-      );
+      if (moveEvent.pointerId !== event.pointerId) return;
+      const dx = moveEvent.clientX - startX;
+      const dy = typeof mode === "object" || (mode === "move" && clip.track === "video") ? moveEvent.clientY - startY : 0;
+      if (!dragging && Math.hypot(dx, dy) < 2) return;
+      dragging = true;
+      const pps = ppsRef.current;
+      const result = typeof mode === "object"
+        ? dragKeyframe(original, mode.curve, mode.keyframe, dx / pps, dy)
+        : dragClip(original, mode, dx / pps, snapping && !moveEvent.altKey ? targets : [], 7 / pps);
+      if ("position" in result) seek(result.position);
+      else setGuide(result.guide);
+      if (mode === "move" && clip.track === "video") {
+        const row = document.elementFromPoint(moveEvent.clientX, moveEvent.clientY)?.closest<HTMLElement>("[data-video-layer]");
+        if (row) result.next.videoLayer = Number(row.dataset.videoLayer);
+      }
+      mutateClips((prev) => prev.map((item) => item.id === clip.id ? result.next : item), dragGroup);
     };
     const onUp = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("blur", onUp);
+      dragCleanup.current = null;
+      setDragLayer(0);
+      setGuide(null);
     };
+    dragCleanup.current = onUp;
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
+    window.addEventListener("blur", onUp);
   };
 
   const addTextClip = () => {
+    pause();
     const trackClips = clipsRef.current.filter((clip) => clip.track === "text");
     const clip: TimelineClip = {
       id: clipId(),
       projectId,
       assetId: null,
       track: "text",
-      startTime: round1(playhead),
+      startTime: seconds(playhead),
       duration: 3,
       trimStart: 0,
       transition: "none",
@@ -288,14 +305,16 @@ export function TimelinePage() {
   };
 
   const addAssetClip = (asset: Asset) => {
-    if (asset.kind !== "video" && asset.kind !== "audio") return;
-    const clip = createMediaClip(asset, clipsRef.current);
+    if (!["video", "image", "audio"].includes(asset.kind)) return;
+    const clip = createMediaClip(asset, clipsRef.current, pickerLayer);
     mutateClips((prev) => [...prev, clip]);
     setSelectedId(clip.id);
+    seek(clip.startTime);
     setPickerOpen(false);
   };
 
   const deleteClip = (id: string) => {
+    pause();
     mutateClips((prev) => prev.filter((clip) => clip.id !== id));
     if (selectedId === id) setSelectedId(null);
   };
@@ -303,35 +322,30 @@ export function TimelinePage() {
   const splitSelected = () => {
     const clip = selectedClip;
     if (!clip) return;
-    if (
-      playhead <= clip.startTime + 0.15 ||
-      playhead >= clip.startTime + clip.duration - 0.15
-    ) {
-      setError("请先把播放头移动到所选片段内部，再进行分割");
+    pause();
+    const offset = seconds(playhead - clip.startTime);
+    if (offset < 0.1 || seconds(clip.duration - offset) < 0.1) {
+      setError("请先把播放头移动到所选片段内部，两侧至少保留 0.1 秒");
       return;
     }
-    const offset = playhead - clip.startTime;
+    const left = trimClip(clip, 0, offset);
+    if (clip.transition === "fadeOut") left.transition = "none";
     const right: TimelineClip = {
-      ...clip,
+      ...trimClip(clip, offset, clip.duration),
       id: clipId(),
-      startTime: round1(playhead),
-      duration: round1(clip.duration - offset),
-      trimStart: round1(clip.trimStart + offset),
+      transition: clip.transition === "fadeOut" ? "fadeOut" : "none",
       orderIndex: clip.orderIndex + 1,
     };
-    mutateClips((prev) => [
-      ...prev.map((item) =>
-        item.id === clip.id ? { ...item, duration: round1(offset) } : item,
-      ),
-      right,
-    ]);
+    mutateClips((prev) => [...prev.map((item) => item.id === clip.id ? left : item), right]);
     setSelectedId(right.id);
   };
 
   const patchClip = (id: string, patch: Partial<TimelineClip>) => {
-    mutateClips((prev) =>
-      prev.map((clip) => (clip.id === id ? { ...clip, ...patch } : clip)),
-    );
+    pause();
+    mutateClips((prev) => prev.map((clip) => {
+      if (clip.id !== id) return clip;
+      return patch.duration !== undefined ? trimClip(clip, 0, patch.duration) : { ...clip, ...patch };
+    }), history.inputGroup.current);
   };
 
   const startExport = async (options: ExportOptions) => {
@@ -346,12 +360,10 @@ export function TimelinePage() {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
-      const snapshot = clipsRef.current;
-      if (persisted.current !== snapshot) {
-        await timelineApi.save(projectId, { settings, clips: snapshot });
-        persisted.current = snapshot;
-        setSaveState("saved");
-        setError(null);
+      const saveError = await saveSnapshot(clipsRef.current);
+      if (saveError !== null) {
+        setExportError("时间线保存失败，未开始导出。" + saveError);
+        return;
       }
       const record = await timelineApi.export(projectId, options);
       setExportResult(record);
@@ -359,7 +371,6 @@ export function TimelinePage() {
       setExportStage("导出完成");
       void assetsApi.list(projectId).then(setAssets).catch((err) => setError(errorMessage(err)));
     } catch (err) {
-      setSaveState((state) => state === "saving" ? "idle" : state);
       setExportError(errorMessage(err));
     } finally {
       void timelineApi.exportsList(projectId).then(setExports).catch((err) => setError(errorMessage(err)));
@@ -368,21 +379,40 @@ export function TimelinePage() {
   };
 
   const mediaAssets = useMemo(() => assets.filter(
-    (asset) => asset.kind === "video" || asset.kind === "audio",
+    (asset) => ["video", "image", "audio"].includes(asset.kind),
   ), [assets]);
   const matchingAssets = useMemo(() => {
     const query = search.toLowerCase().trim();
     return mediaAssets.filter((asset) => asset.name.toLowerCase().includes(query));
   }, [mediaAssets, search]);
   const assetMap = useMemo(() => new Map(assets.map((asset) => [asset.id, asset])), [assets]);
-  const previewAsset = previewClip?.assetId ? assetMap.get(previewClip.assetId) : null;
   const hasVideo = clips.some((clip) => clip.track === "video");
   const openPicker = () => {
     setSearch("");
+    setPickerLayer(selectedClip?.videoLayer ?? 0);
     setPickerOpen(true);
     // 页面打开后，后台生成任务也可能刚完成。
     void assetsApi.list(projectId).then(setAssets).catch((err) => setError(errorMessage(err)));
   };
+
+  function openExport() {
+    if (!exportRunning) {
+      setExportResult(null);
+      setExportError(null);
+      setExportProgress(0);
+      setExportStage("");
+    }
+    setExportOpen(true);
+  }
+
+  usePageCommands(loading ? [] : [
+    { label: "撤销", Icon: UndoIcon, run: history.undo, disabled: !history.canUndo },
+    { label: "重做", Icon: RedoIcon, run: history.redo, disabled: !history.canRedo },
+    { label: "添加素材", Icon: PlusIcon, run: openPicker },
+    { label: "添加字幕", Icon: CaptionIcon, run: addTextClip },
+    { label: "分割片段", Icon: ScissorsIcon, disabled: !selectedClip, run: splitSelected },
+    { label: "导出成片", Icon: DownloadIcon, disabled: !hasVideo && !exportRunning, run: openExport },
+  ]);
 
   if (loading) {
     return <div role="status" className="py-24 text-center text-sm text-fg-muted">正在载入时间线…</div>;
@@ -398,6 +428,14 @@ export function TimelinePage() {
           <CaptionIcon className="size-4" />添加字幕
         </Button>
         <span className="mx-1 h-5 w-px bg-line-strong" />
+        <button type="button" className="icon-button" aria-label="撤销" title="撤销 (⌘/Ctrl + Z)"
+          disabled={!history.canUndo} onClick={history.undo}>
+          <UndoIcon className="size-4" />
+        </button>
+        <button type="button" className="icon-button" aria-label="重做" title="重做 (⇧⌘/Ctrl + Z)"
+          disabled={!history.canRedo} onClick={history.redo}>
+          <RedoIcon className="size-4" />
+        </button>
         <Button variant="ghost" size="sm" onClick={splitSelected} disabled={!selectedClip} title="在播放头处分割">
           <ScissorsIcon className="size-4" />分割
         </Button>
@@ -408,10 +446,13 @@ export function TimelinePage() {
         >
           <TrashIcon className="size-4" />
         </button>
-        <span role="status" className={`mr-1 ml-auto flex items-center gap-1.5 text-xs ${saveState === "saving" ? "text-accent" : "text-fg-subtle"}`}>
+        <span role="status" className={`mr-1 ml-auto flex items-center gap-1.5 text-xs ${saveState === "failed" ? "text-danger" : saveState === "saving" ? "text-accent" : "text-fg-subtle"}`}>
           {saveState === "saved" && <CheckIcon className="size-3.5 text-success" />}
-          {saveState === "saving" ? "保存中…" : saveState === "saved" ? "已保存" : "自动保存"}
+          {saveState === "failed" ? "保存失败" : saveState === "saving" ? "保存中…" : saveState === "saved" ? "已保存" : "自动保存"}
         </span>
+        {saveState === "failed" && (
+          <Button size="sm" onClick={() => void saveSnapshot(clipsRef.current)}>重试保存</Button>
+        )}
         {exports.length > 0 && (
           <Button variant="ghost" size="sm" onClick={() => setHistoryOpen(true)}>
             <JobsIcon className="size-4" />最近导出
@@ -419,16 +460,8 @@ export function TimelinePage() {
         )}
         <Button
           variant="primary"
-          onClick={() => {
-            if (!exportRunning) {
-              setExportResult(null);
-              setExportError(null);
-              setExportProgress(0);
-              setExportStage("");
-            }
-            setExportOpen(true);
-          }}
-          title={hasVideo ? "导出成片" : "先添加视频片段"}
+          onClick={openExport}
+          title={hasVideo ? "导出成片" : "先添加视频或图片"}
           disabled={!hasVideo && !exportRunning}
         >
           <DownloadIcon className="size-4" />
@@ -446,35 +479,15 @@ export function TimelinePage() {
       )}
 
       <div className="grid min-h-[244px] flex-1 grid-cols-[minmax(0,1fr)_clamp(300px,31%,400px)] grid-rows-1 gap-4">
-        <section className="surface flex min-h-0 flex-col overflow-hidden" aria-label="视频预览">
-          <div className="flex h-11 shrink-0 items-center gap-2 px-4">
-            <FrameIcon className="size-4 shrink-0 text-fg-muted" />
-            <h2 className="shrink-0 text-[13px] font-semibold">素材预览</h2>
-            <span className="ml-auto truncate text-xs text-fg-subtle" title={previewClip?.assetName ?? ""}>
-              {previewClip?.assetName}
-            </span>
-          </div>
-          <div className="flex min-h-0 min-w-0 flex-1 items-center justify-center bg-[#10121a] text-center">
-            {previewAsset ? (
-              <MediaPreview key={previewClip?.id} asset={previewAsset} videoRef={videoRef} />
-            ) : previewClip?.assetAbsolutePath ? (
-              <video key={previewClip.id} ref={videoRef} src={convertFileSrc(previewClip.assetAbsolutePath)} controls className="h-full w-full object-contain" />
-            ) : (
-              <div className="flex flex-col items-center">
-                <VideoIcon className="size-8 text-[#a8afc7]" />
-                <h3 className="mt-3 text-sm font-medium text-white">{hasVideo ? "无法读取视频文件" : "视频轨为空"}</h3>
-                <button
-                  type="button" onClick={openPicker}
-                  className="mt-3.5 flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-white/20 bg-white/10 px-3 text-xs text-white transition-colors hover:bg-white/20"
-                >
-                  <PlusIcon className="size-3.5" />选择视频片段
-                </button>
-              </div>
-            )}
-          </div>
-        </section>
+        <TimelinePreview clips={clips} assets={assetMap} settings={settings} playhead={playhead}
+          playing={playing} muted={muted} openPicker={openPicker} />
         <ClipInspector
           clip={selectedClip}
+          asset={assetMap.get(selectedClip?.assetId ?? "")}
+          curve={selectedClip?.track === "video" ? activeCurve : "volumeKeyframes"}
+          selectCurve={setVideoCurve}
+          playhead={playhead}
+          seek={seek}
           settings={settings}
           patch={(changes) => selectedClip && patchClip(selectedClip.id, changes)}
           deselect={() => setSelectedId(null)}
@@ -485,9 +498,20 @@ export function TimelinePage() {
         clips={clips}
         assets={assetMap}
         selectedId={selectedId}
+        videoCurve={activeCurve}
         select={setSelectedId}
         playhead={playhead}
-        seek={setPlayhead}
+        duration={duration}
+        fps={settings.fps}
+        seek={seek}
+        playing={playing}
+        togglePlay={toggle}
+        muted={muted}
+        toggleMute={() => setMuted(!muted)}
+        snapping={snapping}
+        toggleSnap={() => setSnapping(!snapping)}
+        guide={guide}
+        dragLayer={dragLayer}
         pps={pps}
         zoom={setPps}
         beginDrag={beginDrag}
@@ -518,23 +542,30 @@ export function TimelinePage() {
       <Dialog
         open={pickerOpen}
         title="添加素材到时间线"
-        description="视频或音频将追加到对应轨道的末尾。"
+        description="视频和图片追加到所选轨道，编号较大的轨道显示在上层。音频追加到音频轨。"
         onClose={() => setPickerOpen(false)}
         widthClass="max-w-lg"
       >
         {mediaAssets.length === 0 ? (
           <div className="flex flex-col items-center gap-3 rounded-lg border border-dashed border-line-strong bg-base px-4 py-8 text-center text-[13px] text-fg-muted">
             <AssetsIcon className="size-6 text-fg-subtle" />
-            还没有可用的视频或音频素材
+            还没有可用的视频、图片或音频素材
             <Button size="sm" onClick={() => setSection("assets")}>前往素材库</Button>
           </div>
         ) : (
           <>
-            <SearchInput value={search} onChange={setSearch} placeholder="搜索视频或音频" className="w-full" />
+            <div className="flex items-center gap-2">
+              <SearchInput value={search} onChange={setSearch} placeholder="搜索素材" className="min-w-0 flex-1" />
+              <span className="text-xs text-fg-muted">视频轨道</span>
+              <div className="w-20">
+                <Select aria-label="添加到视频轨道" value={String(pickerLayer)} options={VIDEO_TRACK_OPTIONS}
+                  onChange={(value) => setPickerLayer(Number(value))} />
+              </div>
+            </div>
             <div className="mt-3 max-h-[45vh] divide-y divide-line overflow-y-auto">
               {matchingAssets.length === 0 && <p className="py-6 text-center text-xs text-fg-muted">没有匹配的素材</p>}
               {matchingAssets.map((asset) => {
-                const Icon = asset.kind === "video" ? VideoIcon : MusicIcon;
+                const Icon = asset.kind === "audio" ? MusicIcon : VideoIcon;
                 return (
                   <button
                     key={asset.id} type="button" onClick={() => addAssetClip(asset)}
@@ -548,7 +579,7 @@ export function TimelinePage() {
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-[13px] font-medium text-fg">{asset.name}</span>
                       <span className="num mt-1 block text-xs text-fg-subtle">
-                        {asset.kind === "video" ? "视频" : "音频"}
+                        {asset.kind === "video" ? "视频" : asset.kind === "image" ? "图片" : "音频"}
                         {asset.mediaInfo.duration > 0 ? ` · ${asset.mediaInfo.duration.toFixed(1)} 秒` : ""}
                       </span>
                     </span>
