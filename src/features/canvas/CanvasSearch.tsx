@@ -84,7 +84,7 @@ export function CanvasSearch({
         }
       }}
     >
-      <div className="flex h-[30px] w-44 max-w-full items-center gap-2 rounded-lg px-2 transition-colors focus-within:bg-base focus-within:ring-2 focus-within:ring-accent/60">
+      <div className="canvas-search flex h-[30px] w-44 max-w-full items-center gap-2 rounded-lg px-2 transition-colors focus-within:bg-base focus-within:ring-2 focus-within:ring-accent/60">
         <SearchIcon className="size-4 shrink-0 text-fg-subtle" />
         <input
           ref={inputRef}

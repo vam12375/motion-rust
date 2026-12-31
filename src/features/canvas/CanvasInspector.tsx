@@ -1,3 +1,4 @@
+import { TimelineAction } from "./WorkflowControls";
 import { useContext } from "react";
 import type { Node } from "@xyflow/react";
 import { ASPECT_RATIOS } from "../../shared/bridge/types";
@@ -24,6 +25,7 @@ type FlowNode = Node<Record<string, unknown>, string>;
 interface InspectorProps {
   node: FlowNode | null;
   nodeCount: number;
+  selectionCount: number;
   edgeCount: number;
   assets: Asset[];
   providers: ProviderInfo[];
@@ -71,6 +73,7 @@ export function CanvasInspector({
   node,
   assets,
   nodeCount,
+  selectionCount,
   edgeCount,
   providers,
   onPatch,
@@ -95,10 +98,13 @@ export function CanvasInspector({
           </div>
         </dl>
         <div className="px-5 py-5">
-          <h3 className="text-[13px] font-semibold text-fg">节点属性</h3>
-          <p className="mt-2 text-xs leading-5 text-fg-muted">选中节点后，可以在这里修改内容、调整生成参数或查看历史结果。</p>
+          <h3 className="text-[13px] font-semibold text-fg">{selectionCount > 1 ? `已选中 ${selectionCount} 个节点` : "节点属性"}</h3>
+          <p className="mt-2 text-xs leading-5 text-fg-muted">{selectionCount > 1
+            ? "拖动选区可同时移动节点。保存为工作流后，可在其他画布复用选中的节点和连线。"
+            : "选中节点后，可以在这里修改内容、调整生成参数或查看历史结果。"}</p>
           <dl className="mt-6 space-y-3 text-xs text-fg-muted">
-            {[["添加节点", "双击空白处"], ["平移画布", "拖动空白处"], ["缩放画布", "滚轮或触控板"], ["撤销操作", "⌘ / Ctrl + Z"]].map(([label, action]) => (
+            {[["添加节点", "双击空白处"], ["框选工具", "M"], ["节点吸附", "S"], ["临时关闭吸附", "Alt + 拖动"],
+              ["平移画布", "拖动空白处"], ["缩放画布", "滚轮或触控板"], ["撤销操作", "⌘ / Ctrl + Z"]].map(([label, action]) => (
               <div key={label} className="flex items-center justify-between gap-2">
                 <dt>{label}</dt>
                 <dd className="rounded-md border border-line bg-base px-1.5 py-0.5 text-[11px] text-fg-subtle">{action}</dd>
@@ -133,10 +139,11 @@ export function CanvasInspector({
           )
           .slice(-8)
       : [];
+  const selectedAsset = assetsById.get(textOf(data.assetId));
   const template = NODE_TEMPLATES[kind];
   const TemplateIcon = template.icon;
   const models = providers.flatMap((provider) =>
-    provider.models.map((model) => ({ providerId: provider.id, model })),
+    provider.models.map((model) => ({ providerId: provider.id, providerName: provider.displayName, model })),
   );
   const currentProvider = textOf(data.providerId);
   const currentModel = textOf(data.model);
@@ -291,33 +298,20 @@ export function CanvasInspector({
             <Field label="服务商 / 模型">
               <Select
                 aria-label="服务商 / 模型"
-                value={
-                  hasCurrentModel
-                    ? `${currentProvider}::${currentModel}`
-                    : models.length > 0
-                      ? `${models[0].providerId}::${models[0].model.id}`
-                      : ""
-                }
-                placeholder="请先在「设置」配置模型服务商"
+                value={currentProvider + "::" + currentModel}
+                placeholder="请选择视频供应商"
                 options={[
-                  ...(!hasCurrentModel && currentProvider && currentModel
-                    ? [
-                        {
-                          value: `${currentProvider}::${currentModel}`,
-                          label: `${currentModel}（未配置）`,
-                        },
-                      ]
-                    : []),
+                  { value: "::", label: "跟随视频默认设置", description: providers[0]?.displayName },
+                  ...(!hasCurrentModel && currentProvider ? [{ value: currentProvider + "::" + currentModel, label: "原模型已不可用", disabled: true }] : []),
                   ...models.map((entry) => ({
-                    value: `${entry.providerId}::${entry.model.id}`,
+                    value: entry.providerId + "::" + entry.model.id,
                     label: entry.model.label,
-                    description: entry.model.id,
+                    description: entry.providerName,
                   })),
                 ]}
                 onChange={(next) => {
-                  if (!next) return;
-                  const [providerId, model] = next.split("::");
-                  onPatch(node.id, { providerId, model });
+                  const entry = models.find((item) => item.providerId + "::" + item.model.id === next);
+                  onPatch(node.id, { providerId: entry?.providerId ?? "", model: entry?.model.id ?? "" });
                 }}
               />
             </Field>
@@ -365,6 +359,7 @@ export function CanvasInspector({
           </>
         ) : null}
 
+        {selectedAsset && <TimelineAction projectId={selectedAsset.projectId} ids={[selectedAsset.id]} />}
         {historyItems.length > 0 ? (
           <Field label={`生成历史（${historyItems.length}）`}>
             <div className="flex gap-2 overflow-x-auto pb-1">
@@ -407,7 +402,7 @@ export function CanvasInspector({
                     { value: "anthropic", label: "Anthropic 兼容" },
                   ]}
                   onChange={(next) =>
-                    onPatch(node.id, { protocol: next, model: "" })
+                    onPatch(node.id, { protocol: next, providerId: "", model: "" })
                   }
                 />
               </Field>
@@ -449,6 +444,7 @@ export function CanvasInspector({
                         onClick={() =>
                           onPatch(node.id, {
                             prompt: entryPrompt,
+                            providerId: textOf(item.providerId),
                             result,
                             protocol:
                               typeof item.protocol === "string"

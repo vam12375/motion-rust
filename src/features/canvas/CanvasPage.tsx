@@ -14,6 +14,9 @@ import {
   MiniMap,
   ReactFlow,
   ReactFlowProvider,
+  SelectionMode,
+  ViewportPortal,
+  type OnNodesChange,
   addEdge,
   useEdgesState,
   useNodesState,
@@ -44,18 +47,24 @@ import {
   TrashIcon,
   UploadIcon,
 } from "../../shared/ui/icons";
+import { useWorkflow } from "./WorkflowControls";
+import { withGenerationResult } from "./generationResult";
+import { nodeTypes } from "./WorkbenchNode";
 import { CanvasInspector } from "./CanvasInspector";
 import { CanvasMenu, CanvasTools, FlowViewTools, NodePicker } from "./CanvasTools";
+import { bounds, nodeBox, snapBounds, SnapGuides, useCanvasInteraction } from "./SnapGuides";
+import { instantiateWorkflow, uid, workflowSelection, type Workflow } from "./workflows";
+import { WorkflowLibrary, saveAsWorkflow } from "./WorkflowLibrary";
 import { CanvasEmpty } from "./CanvasEmpty";
 import { prefersReducedMotion } from "../../shared/motion";
 import { KeyboardShortcutsDialog } from "./KeyboardShortcutsDialog";
 import { NodeGeneratorBar } from "./NodeGeneratorBar";
+import { useViewportSave } from "./useViewportSave";
 import { LargeCanvas, LARGE_CANVAS_THRESHOLD } from "./LargeCanvas";
 import {
   CanvasAssetsContext,
   NODE_TEMPLATES,
   nodeKindOf,
-  nodeTypes,
   type NodeKind,
 } from "./nodeMeta";
 
@@ -63,14 +72,6 @@ type FlowNode = Node<Record<string, unknown>, string>;
 interface Snapshot {
   nodes: FlowNode[];
   edges: Edge[];
-}
-
-function uid(prefix: string): string {
-  const random =
-    typeof globalThis.crypto?.randomUUID === "function"
-      ? globalThis.crypto.randomUUID()
-      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  return `${prefix}-${random}`;
 }
 
 function edgeFromGraph(edge: {
@@ -94,6 +95,85 @@ function edgeFromGraph(edge: {
   };
 }
 
+function toGraph(currentNodes: FlowNode[], edges: Edge[]): CanvasGraph {
+  const byId = new Map(currentNodes.map((node) => [node.id, node]));
+  return {
+    nodes: currentNodes.map((node) => {
+      let position = node.position;
+      if (node.parentId) {
+        const parent = byId.get(node.parentId);
+        if (parent) {
+          position = {
+            x: parent.position.x + node.position.x,
+            y: parent.position.y + node.position.y,
+          };
+        }
+      }
+      return {
+        id: node.id,
+        type: nodeKindOf(node.data),
+        position,
+        width: node.width ?? null,
+        height: node.height ?? null,
+        data: node.data,
+      };
+    }),
+    edges: edges.map((edge) => ({
+      id: edge.id,
+      source: edge.source,
+      sourceHandle: edge.sourceHandle ?? null,
+      target: edge.target,
+      targetHandle: edge.targetHandle ?? null,
+      edgeType:
+        typeof edge.data?.edgeType === "string"
+          ? edge.data.edgeType
+          : "reference",
+    })),
+  };
+}
+
+function fromGraph(graph: CanvasGraph): Snapshot {
+  const absoluteById = new Map(graph.nodes.map((node) => [node.id, node]));
+  const loadedNodes: FlowNode[] = graph.nodes.map((node) => {
+    const parentId =
+      typeof node.data?.parentId === "string" ? node.data.parentId : undefined;
+    const parent = parentId ? absoluteById.get(parentId) : undefined;
+    const isContainer =
+      node.type === "group" &&
+      Boolean(node.data?.container) &&
+      node.width != null &&
+      node.height != null;
+    return {
+      id: node.id,
+      type: node.type,
+      position: parent
+        ? {
+            x: node.position.x - parent.position.x,
+            y: node.position.y - parent.position.y,
+          }
+        : node.position,
+      width: node.width ?? undefined,
+      height: node.height ?? undefined,
+      parentId: parent ? parentId : undefined,
+      extent: parent ? ("parent" as const) : undefined,
+      style: isContainer
+        ? { width: node.width ?? 400, height: node.height ?? 260 }
+        : undefined,
+      data: { ...node.data, kind: node.type },
+    };
+  });
+  const parentIds = new Set(
+    loadedNodes
+      .map((node) => node.parentId)
+      .filter((id): id is string => Boolean(id)),
+  );
+  loadedNodes.sort(
+    (a, b) => Number(parentIds.has(b.id)) - Number(parentIds.has(a.id)),
+  );
+  const loadedEdges = graph.edges.map(edgeFromGraph);
+  return { nodes: loadedNodes, edges: loadedEdges };
+}
+
 function CanvasEditor({
   canvasId,
   onEnterLargeMode,
@@ -107,6 +187,7 @@ function CanvasEditor({
 
   const [nodes, setNodes, onNodesChange] = useNodesState<FlowNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
+  const loaded = useRef(false);
   const [ready, setReady] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">(
@@ -133,11 +214,31 @@ function CanvasEditor({
 
   const wrapperRef = useRef<HTMLDivElement>(null);
   const { screenToFlowPosition, setViewport, getViewport, fitView, setCenter } = useReactFlow();
+  const { tools, bypass, guides, setGuides } = useCanvasInteraction();
 
   const nodesRef = useRef<FlowNode[]>([]);
   const edgesRef = useRef<Edge[]>([]);
   nodesRef.current = nodes;
   edgesRef.current = edges;
+
+  // React Flow 松手时会再次提交原始坐标。移动和落点共用一次吸附计算规则。
+  const handleNodesChange = useCallback<OnNodesChange<FlowNode>>((changes) => {
+    const moves = changes.getByType("position").filter((move) => move.position && move.dragging !== undefined);
+    if (moves.length) {
+      const positions = new Map(moves.map((move) => [move.id, move.position!]));
+      const moving = nodesRef.current.filter((node) => positions.has(node.id));
+      if (tools.magnet && !bypass.current && moving.length && moving.every((node) => !node.parentId)) {
+        const box = bounds(moving.map((node) => ({ ...nodeBox(node), ...positions.get(node.id) })));
+        const targets = nodesRef.current.filter((node) => !node.parentId && !positions.has(node.id)).map(nodeBox);
+        const snap = snapBounds(box, targets, getViewport().zoom);
+        for (const move of moves) {
+          move.position = { x: move.position!.x + snap.dx, y: move.position!.y + snap.dy };
+        }
+        setGuides(moves[0].dragging ? snap.guides : []);
+      } else setGuides([]);
+    }
+    onNodesChange(changes);
+  }, [tools.magnet, bypass, getViewport, onNodesChange, setGuides]);
 
   const historyRef = useRef<{ past: Snapshot[]; future: Snapshot[] }>({
     past: [],
@@ -147,8 +248,9 @@ function CanvasEditor({
     null,
   );
   const saveTimerRef = useRef<number | null>(null);
-  const moveTimerRef = useRef<number | null>(null);
+  const scheduleViewportSave = useViewportSave(canvasScopeId);
   const skipViewportSaveRef = useRef(true);
+  const initialFitTimerRef = useRef<number | null>(null);
 
   const takeSnapshot = useCallback((): Snapshot => {
     return {
@@ -185,43 +287,13 @@ function CanvasEditor({
     [setNodes, setEdges],
   );
 
-  const persistNow = useCallback(async () => {
-    if (!projectId) return;
-    const currentNodes = nodesRef.current;
-    const graph: CanvasGraph = {
-      nodes: currentNodes.map((node) => {
-        let position = node.position;
-        if (node.parentId) {
-          const parent = currentNodes.find((item) => item.id === node.parentId);
-          if (parent) {
-            position = {
-              x: parent.position.x + node.position.x,
-              y: parent.position.y + node.position.y,
-            };
-          }
-        }
-        return {
-          id: node.id,
-          type: nodeKindOf(node.data),
-          position,
-          width: node.width ?? null,
-          height: node.height ?? null,
-          data: node.data,
-        };
-      }),
-      edges: edgesRef.current.map((edge) => ({
-        id: edge.id,
-        source: edge.source,
-        sourceHandle: edge.sourceHandle ?? null,
-        target: edge.target,
-        targetHandle: edge.targetHandle ?? null,
-        edgeType:
-          typeof edge.data?.edgeType === "string"
-            ? edge.data.edgeType
-            : "reference",
-      })),
-      viewport: getViewport(),
-    };
+  const saveSnapshot = useCallback(async () => {
+    if (!loaded.current) throw new Error("画布尚未成功载入，已阻止保存和提交");
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const graph = { ...toGraph(nodesRef.current, edgesRef.current), viewport: getViewport() };
     try {
       await canvasApi.save(canvasScopeId, graph);
       setSaveState("saved");
@@ -231,11 +303,17 @@ function CanvasEditor({
           minute: "2-digit",
         }),
       );
+      return graph;
     } catch (err) {
       setSaveState("error");
       setLoadError(errorMessage(err));
+      throw err;
     }
   }, [canvasScopeId, getViewport]);
+
+  const persistNow = useCallback(async () => {
+    await saveSnapshot().catch(() => {});
+  }, [saveSnapshot]);
 
   const markDirty = useCallback(() => {
     setSaveState("saving");
@@ -250,6 +328,7 @@ function CanvasEditor({
   useEffect(() => {
     if (!projectId || !canvasScopeId) return;
     let cancelled = false;
+    loaded.current = false;
     setReady(false);
     setLoadError(null);
     skipViewportSaveRef.current = true;
@@ -261,44 +340,7 @@ function CanvasEditor({
     ])
       .then(([graph, assetList, providerList]) => {
         if (cancelled) return;
-        const absoluteById = new Map(graph.nodes.map((node) => [node.id, node]));
-        const loadedNodes: FlowNode[] = graph.nodes.map((node) => {
-          const parentId =
-            typeof node.data?.parentId === "string" ? node.data.parentId : undefined;
-          const parent = parentId ? absoluteById.get(parentId) : undefined;
-          const isContainer =
-            node.type === "group" &&
-            Boolean(node.data?.container) &&
-            node.width != null &&
-            node.height != null;
-          return {
-            id: node.id,
-            type: node.type,
-            position: parent
-              ? {
-                  x: node.position.x - parent.position.x,
-                  y: node.position.y - parent.position.y,
-                }
-              : node.position,
-            width: node.width ?? undefined,
-            height: node.height ?? undefined,
-            parentId: parent ? parentId : undefined,
-            extent: parent ? ("parent" as const) : undefined,
-            style: isContainer
-              ? { width: node.width ?? 400, height: node.height ?? 260 }
-              : undefined,
-            data: { ...node.data, kind: node.type },
-          };
-        });
-        const parentIds = new Set(
-          loadedNodes
-            .map((node) => node.parentId)
-            .filter((id): id is string => Boolean(id)),
-        );
-        loadedNodes.sort(
-          (a, b) => Number(parentIds.has(b.id)) - Number(parentIds.has(a.id)),
-        );
-        const loadedEdges = graph.edges.map(edgeFromGraph);
+        const { nodes: loadedNodes, edges: loadedEdges } = fromGraph(graph);
         nodesRef.current = loadedNodes;
         edgesRef.current = loadedEdges;
         historyRef.current = { past: [], future: [] };
@@ -306,18 +348,23 @@ function CanvasEditor({
         setEdges(loadedEdges);
         setAssets(assetList);
         setProviders(providerList);
+        loaded.current = true;
         setReady(true);
 
+        // 初始化完成即可记录用户操作，避免固定延迟吞掉首次缩放。
+        const finishRestore = () => {
+          if (!cancelled) skipViewportSaveRef.current = false;
+        };
         if (graph.viewport) {
-          setViewport(graph.viewport);
+          void setViewport(graph.viewport).finally(finishRestore);
         } else if (loadedNodes.length > 0) {
-          window.setTimeout(() => {
-            if (!cancelled) void fitView({ padding: { x: 40, y: 80 }, maxZoom: 1.1, duration: 0 });
+          initialFitTimerRef.current = window.setTimeout(() => {
+            initialFitTimerRef.current = null;
+            if (!cancelled) void fitView({ padding: { x: 40, y: 80 }, maxZoom: 1.1, duration: 0 }).finally(finishRestore);
           }, 60);
+        } else {
+          finishRestore();
         }
-        window.setTimeout(() => {
-          skipViewportSaveRef.current = false;
-        }, 800);
       })
       .catch((err) => {
         if (cancelled) return;
@@ -327,6 +374,10 @@ function CanvasEditor({
 
     return () => {
       cancelled = true;
+      if (initialFitTimerRef.current !== null) {
+        window.clearTimeout(initialFitTimerRef.current);
+        initialFitTimerRef.current = null;
+      }
     };
   }, [canvasScopeId, setNodes, setEdges, setViewport, fitView]);
 
@@ -337,10 +388,6 @@ function CanvasEditor({
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
         void persistNow();
-      }
-      if (moveTimerRef.current) {
-        window.clearTimeout(moveTimerRef.current);
-        moveTimerRef.current = null;
       }
     };
   }, [persistNow]);
@@ -459,6 +506,28 @@ function CanvasEditor({
       ),
     );
   }, [pushHistory, applyGraph, collectRemovedNodeIds]);
+
+  function saveSelection() {
+    const ids = collectRemovedNodeIds(new Set(nodes.filter((node) => node.selected).map((node) => node.id)));
+    saveAsWorkflow(workflowSelection(toGraph(nodes, edges), ids));
+  }
+
+  function insertWorkflow({ graph }: Workflow) {
+    if (nodes.length + graph.nodes.length > 2000 || edges.length + graph.edges.length > 5000) {
+      throw new Error("插入后将超过整图保存上限（2000 个节点或 5000 条连线）。请从画布库创建独立画布。");
+    }
+    const existing = nodes.filter((node) => !node.parentId).map(nodeBox);
+    const box = existing.length ? bounds(existing) : null;
+    const origin = box ? { x: box.x, y: box.y + box.height + 96 } : undefined;
+    const added = fromGraph(instantiateWorkflow(graph, origin));
+    const roots = added.nodes.filter((node) => !node.parentId);
+    pushHistory();
+    applyGraph(
+      [...nodes.map((node) => ({ ...node, selected: false })), ...added.nodes.map((node) => ({ ...node, selected: !node.parentId }))],
+      [...edges.map((edge) => ({ ...edge, selected: false })), ...added.edges],
+    );
+    void fitView({ nodes: roots, padding: { x: 40, y: 120 }, maxZoom: 1.1, duration: prefersReducedMotion() ? 0 : 240 });
+  }
 
   const deleteNode = useCallback(
     (id: string) => {
@@ -1000,16 +1069,17 @@ function CanvasEditor({
     [pushHistory, applyGraph],
   );
 
-  const handleMoveEnd = useCallback(
+  const handleMove = useCallback(
     (_event: MouseEvent | TouchEvent | null, viewport: Viewport) => {
+      if (initialFitTimerRef.current !== null) {
+        window.clearTimeout(initialFitTimerRef.current);
+        initialFitTimerRef.current = null;
+        skipViewportSaveRef.current = false;
+      }
       if (!projectId || !canvasScopeId || skipViewportSaveRef.current) return;
-      if (moveTimerRef.current) window.clearTimeout(moveTimerRef.current);
-      moveTimerRef.current = window.setTimeout(() => {
-        moveTimerRef.current = null;
-        void canvasApi.saveViewport(canvasScopeId, viewport).catch(() => {});
-      }, 450);
+      scheduleViewportSave(viewport);
     },
-    [projectId, canvasScopeId],
+    [projectId, canvasScopeId, scheduleViewportSave],
   );
 
   // 键盘快捷键
@@ -1091,7 +1161,7 @@ function CanvasEditor({
         node.id === payload.nodeId
           ? {
               ...node,
-              data: { ...node.data, assetId: payload.assetId, name: payload.name },
+              data: withGenerationResult(node.data, payload),
             }
           : node,
       );
@@ -1131,11 +1201,6 @@ function CanvasEditor({
     [setNodes, setCenter, getViewport],
   );
 
-  const selectedNode = useMemo(
-    () => nodes.find((node) => node.selected) ?? null,
-    [nodes],
-  );
-
   const selectionState = useMemo(() => {
     const selected = nodes.filter((node) => node.selected);
     const topLevel = selected.filter(
@@ -1143,10 +1208,24 @@ function CanvasEditor({
     );
     const group = selected.find((node) => node.data.container);
     return {
+      count: selected.length,
+      single: selected.length === 1 ? selected[0] : null,
       canGroup: topLevel.length >= 2,
       groupId: group?.id ?? null,
     };
   }, [nodes]);
+  const selectedNode = selectionState.single;
+  const workflow = useWorkflow({
+    projectId, canvasId, selection: nodes.filter((node) => node.selected).map((node) => node.id),
+    snapshot: saveSnapshot,
+    onOutput: (id, fields, asset) => {
+      if (asset) setAssets((items) => [asset, ...items.filter((item) => item.id !== asset.id)]);
+      const current = nodesRef.current.find((node) => node.id === id);
+      if (!current) return;
+      const patch = asset && current.type === "videoGen" ? withGenerationResult(current.data, { assetId: asset.id, name: asset.name }) : fields;
+      patchNodeData(id, patch);
+    },
+  });
 
   const seedStress = useCallback(async () => {
     if (!projectId || seeding || saveState === "saving" || saveState === "error") return;
@@ -1175,6 +1254,12 @@ function CanvasEditor({
     setNodeMenu(null);
     setQuickMenu(null);
   };
+  if (ready && !loaded.current) {
+    return <div className="flex h-full flex-col items-center justify-center gap-4 bg-base">
+      <p role="alert" className="text-sm text-danger">{loadError || "无法载入画布"}</p>
+      <Button onClick={() => useAppStore.getState().setCanvasId(null)}>返回画布库</Button>
+    </div>;
+  }
   const showGenerator = selectedNode && nodeKindOf(selectedNode.data).endsWith("Gen");
 
   return (
@@ -1199,12 +1284,15 @@ function CanvasEditor({
           nodes={nodes}
           edges={edges}
           nodeTypes={nodeTypes}
-          onNodesChange={onNodesChange}
+          onNodesChange={handleNodesChange}
+          selectionOnDrag={tools.marquee}
+          selectionMode={SelectionMode.Partial}
+          panOnDrag={tools.marquee ? [1] : [0, 1]}
           onEdgesChange={onEdgesChange}
           onConnect={onConnect}
           onNodeDragStart={() => pushHistory()}
           onNodeDragStop={() => markDirty()}
-          onMoveEnd={handleMoveEnd}
+          onMove={handleMove}
           onPaneClick={closeMenus}
           onNodeContextMenu={(event, node) => {
             event.preventDefault();
@@ -1236,6 +1324,7 @@ function CanvasEditor({
             size={1.2}
             color="var(--flow-dot)"
           />
+          {guides.length > 0 && <ViewportPortal><SnapGuides guides={guides} /></ViewportPortal>}
           {nodes.length > 0 && !showGenerator ? (
             <MiniMap
               position="bottom-right"
@@ -1253,8 +1342,11 @@ function CanvasEditor({
 
         <CanvasTools
           canvasId={canvasScopeId}
+          tools={tools}
+          onSaveWorkflow={selectionState.count ? saveSelection : undefined}
           onLocate={locateSearchHit}
           beforeSearch={persistNow}
+          workflow={workflow.controls}
           onAdd={() => {
             setQuickMenu(null);
             setNodeMenu(null);
@@ -1265,11 +1357,11 @@ function CanvasEditor({
           onRedo={redo}
           canUndo={historyRef.current.past.length > 0}
           canRedo={historyRef.current.future.length > 0}
-          onDelete={selectedNode || edges.some((edge) => edge.selected) ? deleteSelected : undefined}
+          onDelete={selectionState.count || edges.some((edge) => edge.selected) ? deleteSelected : undefined}
           inspectorOpen={inspectorOpen}
           onToggleInspector={() => setInspectorOpen(!inspectorOpen)}
         >
-          {selectionState.canGroup || selectionState.groupId ? (
+          {selectionState.count > 1 || selectionState.groupId ? (
             <div className="canvas-dock absolute left-0 top-full mt-2" role="group" aria-label="排列节点">
               {selectionState.canGroup ? (
                 <>
@@ -1285,6 +1377,7 @@ function CanvasEditor({
               {selectionState.groupId ? (
                 <Button variant="ghost" size="sm" onClick={ungroupSelected} title="取消编组 (⇧⌘/Ctrl + G)">取消编组</Button>
               ) : null}
+              <Button variant="ghost" size="sm" onClick={saveSelection}>保存为工作流</Button>
             </div>
           ) : null}
         </CanvasTools>
@@ -1314,7 +1407,8 @@ function CanvasEditor({
         ) : null}
 
       <NodeGeneratorBar
-        projectId={projectId}
+        workflow={workflow}
+        connections={edges.filter((edge) => edge.target === selectedNode?.id).length}
         node={
           selectedNode
             ? {
@@ -1326,8 +1420,7 @@ function CanvasEditor({
         }
         providers={providers}
         onPatchData={patchNodeData}
-        onAssetCreated={(asset) => setAssets((previous) => [asset, ...previous])}
-        beforeCreate={persistNow}
+
       />
 
       {paletteOpen || quickMenu ? (
@@ -1411,6 +1504,7 @@ function CanvasEditor({
           <aside className="w-[clamp(254px,23vw,304px)] shrink-0 border-l border-line bg-panel" aria-label="节点属性">
             <CanvasInspector
               node={selectedNode}
+              selectionCount={selectionState.count}
               nodeCount={nodes.length}
               edgeCount={edges.length}
               assets={assets}
@@ -1440,6 +1534,7 @@ function CanvasEditor({
           {saveState === "error" ? <p role="alert" className="mt-3 text-xs text-danger">请先解决当前画布的保存错误。</p> : null}
         </Dialog>
         <KeyboardShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+        <WorkflowLibrary disabled={!ready} onUse={insertWorkflow} />
       </div>
     </CanvasAssetsContext.Provider>
   );

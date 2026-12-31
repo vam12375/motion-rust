@@ -37,6 +37,11 @@
     cursor: not-allowed;
   }
 
+  .canvas-tool[aria-pressed="true"], .canvas-tool[aria-pressed="true"]:hover {
+    background: color-mix(in srgb, var(--color-accent) 12%, transparent);
+    color: var(--color-accent);
+  }
+
   .canvas-divider {
     width: 1px;
     height: 16px;
@@ -47,12 +52,21 @@
 }
 
 .canvas-stage {
+  container-type: inline-size;
+  --xy-selection-background-color: color-mix(in srgb, var(--color-accent) 7%, transparent);
+  --xy-selection-border: 1px solid var(--color-accent);
   --canvas-shadow: var(--shadow-float);
   --canvas-edge: color-mix(in srgb, var(--color-fg-subtle) 48%, var(--color-line));
   position: relative;
   flex: 1;
   min-width: 0;
   overflow: hidden;
+}
+
+@container (max-width: 610px) {
+  .canvas-tool { width: 26px; }
+  .canvas-divider { margin-inline: 1px; }
+  .canvas-dock [data-node-picker] { padding-inline: 8px; }
 }
 
 .canvas-stage .react-flow__edge.selected .react-flow__edge-path {
@@ -75,4 +89,13 @@
 
 .canvas-stage .react-flow__handle:hover {
   box-shadow: 0 0 0 5px color-mix(in srgb, var(--color-accent) 20%, transparent);
+}
+
+@container (max-width: 850px) {
+  .canvas-dock .canvas-search { width: 100px; }
+  .exit-canvas, .workflow-start { padding-inline: 6px; }
+}
+
+@container (max-width: 725px) {
+  .exit-canvas span, .workflow-start span { display: none; }
 }

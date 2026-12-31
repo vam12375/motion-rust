@@ -1,264 +1,63 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { useAppStore } from "../../app/store";
-import type { Asset } from "../../shared/bridge/assets";
-import { batchApi } from "../../shared/bridge/batch";
-import { gatewayApi } from "../../shared/bridge/gateway";
+import { modelFields } from "../../shared/bridge/gateway";
 import type { ProviderInfo } from "../../shared/bridge/jobs";
 import { ASPECT_RATIOS } from "../../shared/bridge/types";
 import { errorMessage } from "../../shared/format";
 import { Button } from "../../shared/ui/Button";
 import { Select } from "../../shared/ui/Select";
 import { ChevronDownIcon, SparklesIcon } from "../../shared/ui/icons";
+import { VideoPresetButton } from "../batch/VideoPresetButton";
+import type { useWorkflow } from "./WorkflowControls";
+import { capabilityFor, resolveModel } from "./executionPlan";
+import { numberOf, textOf } from "./nodeMeta";
 
-function textOf(value: unknown): string {
-  return typeof value === "string" ? value : "";
-}
+const IMAGE_SIZES = ["1024x1024", "1280x720", "720x1280", "1024x1536", "1536x1024"];
 
-function numberOf(value: unknown, fallback: number): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
-
-const IMAGE_SIZES = [
-  "1024x1024",
-  "1280x720",
-  "720x1280",
-  "1024x1536",
-  "1536x1024",
-];
-
-/**
- * 选中 imageGen / videoGen 节点时出现在画布底部的轻量生成器。
- * 图片节点直接调用真实生图模型并把结果回填到节点；文本节点调用 OpenAI / Anthropic 文本模型；
- * 视频节点创建 1 个生成任务进入队列。
- */
-export function NodeGeneratorBar({
-  projectId,
-  node,
-  providers,
-  onPatchData,
-  onAssetCreated,
-  beforeCreate,
-}: {
-  projectId: string;
+export function NodeGeneratorBar({ node, providers, onPatchData, workflow, connections }: {
   node: { id: string; type: string; data: Record<string, unknown> } | null;
   providers: ProviderInfo[];
   onPatchData: (id: string, patch: Record<string, unknown>) => void;
-  onAssetCreated?: (asset: Asset) => void;
-  /** 提交任务前刷新画布持久化，确保回填目标节点已落库。 */
-  beforeCreate?: () => Promise<void> | void;
+  workflow: ReturnType<typeof useWorkflow>;
+  connections: number;
 }) {
   const setSection = useAppStore((state) => state.setSection);
-  const kind = node?.type ?? "";
-  const isImage = kind === "imageGen";
-  const isVideo = kind === "videoGen";
-  const isText = kind === "textGen";
-  const visible = Boolean(node && (isImage || isVideo || isText));
-
-  const [gatewayImageModel, setGatewayImageModel] = useState("");
-  const [gatewayTextOpenai, setGatewayTextOpenai] = useState("");
-  const [gatewayTextAnthropic, setGatewayTextAnthropic] = useState("");
-  const [size, setSize] = useState("1024x1024");
   const [collapsed, setCollapsed] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [invalid, setInvalid] = useState("");
+  useEffect(() => { setCollapsed(false); setInvalid(""); }, [node?.id]);
+  if (!node || !node.type.endsWith("Gen")) return null;
 
-  useEffect(() => {
-    setCollapsed(false);
-    setError(null);
-    setNotice(null);
-  }, [node?.id]);
-
-  useEffect(() => {
-    if (!visible || !(isImage || isText)) return;
-    let disposed = false;
-    gatewayApi
-      .getConfig()
-      .then((config) => {
-        if (disposed) return;
-        setGatewayImageModel(config.imageModel);
-        setGatewayTextOpenai(config.textModelOpenai);
-        setGatewayTextAnthropic(config.textModelAnthropic);
-      })
-      .catch(() => {});
-    return () => {
-      disposed = true;
-    };
-  }, [visible, isImage, isText, projectId]);
-
-  const modelEntries = useMemo(
-    () =>
-      providers.flatMap((provider) =>
-        provider.models.map((model) => ({
-          providerId: provider.id,
-          providerName: provider.displayName,
-          model,
-        })),
-      ),
-    [providers],
-  );
-
-  if (!node || !visible) return null;
-
+  const { directory, run, busy } = workflow;
+  const active = run?.single && run.steps[0].id === node.id ? run.steps[0] : null;
+  const error = invalid || (active?.state === "failed" ? active.detail : "");
+  const notice = !error && active?.detail;
+  const generate = async () => {
+    setInvalid("");
+    try { await workflow.single(node.id); }
+    catch (err) { setInvalid(errorMessage(err)); }
+  };
+  const isImage = node.type === "imageGen";
+  const isVideo = node.type === "videoGen";
+  const isText = node.type === "textGen";
   const prompt = textOf(node.data.prompt);
   const durationSeconds = numberOf(node.data.durationSeconds, 5);
   const negativePrompt = textOf(node.data.negativePrompt);
   const aspectRatio = textOf(node.data.aspectRatio) || "16:9";
-
-  const currentProviderId = textOf(node.data.providerId) || modelEntries[0]?.providerId || "";
-  const currentModelId = textOf(node.data.model) || modelEntries[0]?.model.id || "";
-  const currentEntry =
-    modelEntries.find(
-      (entry) =>
-        entry.providerId === currentProviderId && entry.model.id === currentModelId,
-    ) ?? modelEntries[0];
-  const effectiveImageModel =
-    textOf(node.data.model).trim() || gatewayImageModel.trim();
-  const textProtocol = textOf(node.data.protocol) === "anthropic" ? "anthropic" : "openai";
-  const effectiveTextModel =
-    textOf(node.data.model).trim() ||
-    (textProtocol === "anthropic" ? gatewayTextAnthropic : gatewayTextOpenai).trim();
-
-  const generateImage = async () => {
-    if (!prompt.trim()) {
-      setError("请先填写生图提示词");
-      return;
-    }
-    if (!effectiveImageModel) {
-      setError("请先填写生图模型（可在「设置 → 模型连接」配置默认生图模型）");
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const assets = await gatewayApi.generateImage(projectId, {
-        prompt: prompt.trim(),
-        model: effectiveImageModel,
-        size,
-        n: 1,
-      });
-      const asset = assets[0];
-      if (!asset) {
-        setNotice("生成完成，但服务商没有返回图片");
-        return;
-      }
-      const existingHistory = Array.isArray(node.data.history)
-        ? (node.data.history as unknown[])
-        : [];
-      onPatchData(node.id, {
-        prompt: prompt.trim(),
-        model: effectiveImageModel,
-        assetId: asset.id,
-        name: asset.name,
-        history: [
-          ...existingHistory,
-          { assetId: asset.id, name: asset.name, createdAt: new Date().toISOString() },
-        ].slice(-8),
-      });
-      onAssetCreated?.(asset);
-      setNotice(`已生成图片「${asset.name}」并加入素材库`);
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const generateText = async () => {
-    if (!prompt.trim()) {
-      setError("请先填写提示词");
-      return;
-    }
-    if (!effectiveTextModel) {
-      setError(
-        textProtocol === "anthropic"
-          ? "请先填写 Anthropic 文本模型（可在「设置 → 模型连接」配置）"
-          : "请先填写 OpenAI 文本模型（可在「设置 → 模型连接」配置）",
-      );
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const result = await gatewayApi.testText(
-        textProtocol,
-        effectiveTextModel,
-        prompt.trim(),
-      );
-      const existingHistory = Array.isArray(node.data.history)
-        ? (node.data.history as unknown[])
-        : [];
-      onPatchData(node.id, {
-        prompt: prompt.trim(),
-        protocol: textProtocol,
-        model: effectiveTextModel,
-        result: result.reply,
-        latencyMs: result.latencyMs,
-        history: [
-          ...existingHistory,
-          {
-            prompt: prompt.trim(),
-            result: result.reply,
-            protocol: textProtocol,
-            model: effectiveTextModel,
-            createdAt: new Date().toISOString(),
-          },
-        ].slice(-8),
-      });
-      setNotice(`已生成文本（${result.model} · ${result.latencyMs}ms）`);
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const submitVideo = async () => {
-    if (!prompt.trim()) {
-      setError("请先填写提示词");
-      return;
-    }
-    if (!currentEntry) {
-      setError("尚未配置视频模型：请先在「设置 → 模型连接」填写 Tokon Base URL、API Key 与生视频模型");
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      await beforeCreate?.();
-      const detail = await batchApi.create(projectId, {
-        name: `画布生成 · ${prompt.trim().slice(0, 24)}`,
-        providerId: currentEntry.providerId,
-        model: currentEntry.model.id,
-        promptLines: [
-          {
-            prompt: prompt.trim(),
-            copies: 1,
-            negativePrompt: negativePrompt.trim(),
-            durationSeconds,
-            canvasNodeId: node.id,
-          },
-        ],
-        params: { durationSeconds, aspectRatio },
-      });
-      onPatchData(node.id, {
-        providerId: currentEntry.providerId,
-        model: currentEntry.model.id,
-        durationSeconds,
-        aspectRatio,
-        negativePrompt,
-      });
-      setNotice(`已提交 1 个视频任务（批次「${detail.name}」），进入队列处理。`);
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
+  const textProtocol = node.data.protocol === "anthropic" ? "anthropic" : "openai";
+  const size = textOf(node.data.size) || IMAGE_SIZES[0];
+  const route = directory && resolveModel(node, directory, providers);
+  const capability = capabilityFor(node);
+  const pinned = textOf(node.data.providerId);
+  const modelEntries = providers.flatMap((provider) => provider.models.map((model) => ({
+    providerId: provider.id, providerName: provider.displayName, model,
+  })));
+  const currentEntry = modelEntries.find((entry) => entry.providerId === route?.providerId && entry.model.id === route.model);
+  const selector = !isVideo && <Select size="sm" className="max-w-36" aria-label="节点供应商"
+    value={pinned} placeholder="供应商已移除" options={[
+      { value: "", label: "跟随默认", description: directory?.providers.find((item) => item.id === directory.routes[capability])?.displayName },
+      ...(directory?.providers ?? []).map((provider) => ({ value: provider.id, label: provider.displayName,
+        description: provider[modelFields[capability]] || "可手动输入模型" })),
+    ]} onChange={(providerId) => onPatchData(node.id, { providerId, model: "" })} />;
   return (
     <div
       className="large-ui canvas-ui absolute bottom-[68px] left-1/2 z-20 max-h-[50%] w-[min(640px,calc(100%-32px))] -translate-x-1/2 cursor-default select-text overflow-y-auto overscroll-contain rounded-xl border border-line bg-panel p-3 shadow-[var(--shadow-float)]"
@@ -279,8 +78,21 @@ export function NodeGeneratorBar({
           </span>
         </div>
         <span className="ml-auto truncate text-xs text-fg-subtle">
-          {isText ? effectiveTextModel || "未选择模型" : isImage ? effectiveImageModel || "未选择模型" : currentEntry?.providerName || "尚未配置视频模型"}
+          {connections > 0 && <span className="mr-2 text-accent" title="单步生成使用现有上游输入，运行工作流可重新生成整条链路">{connections} 路输入</span>}
+          {route?.providerName} · {route?.model || "未配置模型"}
         </span>
+        {isVideo && (
+          <VideoPresetButton
+            disabled={busy}
+            providers={providers}
+            value={{
+              providerId: currentEntry?.providerId ?? "",
+              model: currentEntry?.model.id ?? "",
+              durationSeconds, aspectRatio,
+            }}
+            onApply={(value) => onPatchData(node.id, { ...value })}
+          />
+        )}
         <button
           type="button"
           className="canvas-tool -my-1 size-6"
@@ -321,18 +133,14 @@ export function NodeGeneratorBar({
               { value: "anthropic", label: "Anthropic 兼容" },
             ]}
             onChange={(next) =>
-              onPatchData(node.id, { protocol: next, model: "" })
+              onPatchData(node.id, { protocol: next, providerId: "", model: "" })
             }
           />
+          {selector}
           <input
             className="input h-8 min-w-0 flex-1 font-mono text-xs"
-            value={
-              textOf(node.data.model) ||
-              (textProtocol === "anthropic" ? gatewayTextAnthropic : gatewayTextOpenai)
-            }
-            placeholder={
-              textProtocol === "anthropic" ? "例如 claude-sonnet-4-5" : "例如 gpt-5.4-mini"
-            }
+            value={textOf(node.data.model)}
+            placeholder={route?.model || "填写文本模型"}
             aria-label="文本模型"
             onChange={(event) => onPatchData(node.id, { model: event.target.value })}
           />
@@ -340,7 +148,7 @@ export function NodeGeneratorBar({
             variant="primary"
             size="sm"
             className="ml-auto"
-            onClick={() => void generateText()}
+            onClick={() => void generate()}
             disabled={busy}
           >
             {busy ? "生成中…" : "生成文本"}
@@ -348,10 +156,11 @@ export function NodeGeneratorBar({
         </div>
       ) : isImage ? (
         <div className="mt-2 flex items-center gap-2">
+          {selector}
           <input
             className="input h-8 min-w-0 flex-1 font-mono text-xs"
-            value={textOf(node.data.model) || gatewayImageModel}
-            placeholder="生图模型，例如 gpt-image-2"
+            value={textOf(node.data.model)}
+            placeholder={route?.model || "填写生图模型"}
             aria-label="生图模型"
             onChange={(event) => onPatchData(node.id, { model: event.target.value })}
           />
@@ -364,13 +173,13 @@ export function NodeGeneratorBar({
               value: item,
               label: item.replace("x", "×"),
             }))}
-            onChange={setSize}
+            onChange={(size) => onPatchData(node.id, { size })}
           />
           <Button
             variant="primary"
             size="sm"
             className="ml-auto"
-            onClick={() => void generateImage()}
+            onClick={() => void generate()}
             disabled={busy}
           >
             {busy ? "生成中…" : "生成图片"}
@@ -381,21 +190,19 @@ export function NodeGeneratorBar({
           <div className="mt-2 grid grid-cols-[minmax(0,1fr)_5.25rem_5.25rem_minmax(0,1fr)] gap-2">
             <Select
               size="sm"
-              value={
-                currentEntry
-                  ? `${currentEntry.providerId}::${currentEntry.model.id}`
-                  : ""
-              }
-              placeholder="请先在设置中配置视频模型"
+              value={pinned ? pinned + "::" + textOf(node.data.model) : ""}
+              placeholder="原模型已不可用"
               aria-label="视频模型"
-              options={modelEntries.map((entry) => ({
-                value: `${entry.providerId}::${entry.model.id}`,
-                label: entry.model.label,
-                description: entry.model.id,
-              }))}
+              options={[
+                { value: "", label: "跟随默认", description: providers[0]?.displayName },
+                ...modelEntries.map((entry) => ({
+                  value: entry.providerId + "::" + entry.model.id,
+                  label: entry.model.label, description: entry.providerName,
+                })),
+              ]}
               onChange={(next) => {
-                const [providerId, model] = next.split("::");
-                if (providerId && model) onPatchData(node.id, { providerId, model });
+                const item = modelEntries.find((entry) => entry.providerId + "::" + entry.model.id === next);
+                onPatchData(node.id, { providerId: item?.providerId ?? "", model: item?.model.id ?? "" });
               }}
             />
             <Select
@@ -437,8 +244,8 @@ export function NodeGeneratorBar({
               variant="primary"
               size="sm"
               className="ml-auto shrink-0"
-              onClick={() => void submitVideo()}
-              disabled={busy || modelEntries.length === 0}
+              onClick={() => void generate()}
+              disabled={busy}
             >
               {busy ? "提交中…" : "提交生成任务"}
             </Button>
@@ -453,15 +260,13 @@ export function NodeGeneratorBar({
           className="mt-2 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-1.5 text-xs leading-relaxed text-danger [overflow-wrap:anywhere]"
         >
           {error}
-          {isImage || isText ? (
-            <button
+          <button
               type="button"
               className="ml-2 cursor-pointer underline underline-offset-2"
               onClick={() => setSection("settings")}
             >
               前往设置 →
-            </button>
-          ) : null}
+          </button>
         </div>
       ) : null}
       {notice ? (

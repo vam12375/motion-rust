@@ -1,9 +1,13 @@
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { useReactFlow, useViewport } from "@xyflow/react";
+import { CommandLauncher } from "../../app/CommandLauncher";
 import { useAppStore } from "../../app/store";
+import { usePageCommands } from "../../app/pageCommands";
 import { prefersReducedMotion } from "../../shared/motion";
 import { Button } from "../../shared/ui/Button";
-import { ArrowLeftIcon, PlusIcon, SidebarIcon, TrashIcon } from "../../shared/ui/icons";
+import { ArrowLeftIcon, FrameIcon, LayersIcon, PlusIcon, SidebarIcon, TrashIcon } from "../../shared/ui/icons";
+import { openWorkflowLibrary } from "./WorkflowLibrary";
+import type { useCanvasInteraction } from "./SnapGuides";
 import { NODE_KINDS, NODE_TEMPLATES, nodeIconClass, type NodeKind } from "./nodeMeta";
 import { CanvasSearch } from "./CanvasSearch";
 import type { CanvasSearchHit } from "../../shared/bridge/canvas";
@@ -21,9 +25,10 @@ const undoPath = "M9 5 3 11l6 6M4 11h10a7 7 0 0 1 7 7v1";
 
 export function CanvasTools({
   canvasId, onLocate, beforeSearch, onAdd, adding, onUndo, onRedo, canUndo, canRedo,
-  onDelete, inspectorOpen, onToggleInspector, children,
+  workflow, onDelete, inspectorOpen, onToggleInspector, tools, onSaveWorkflow, children,
 }: {
   canvasId: string;
+  workflow: ReactNode;
   onLocate: (hit: CanvasSearchHit) => void;
   beforeSearch?: () => Promise<void>;
   onAdd: () => void;
@@ -35,20 +40,41 @@ export function CanvasTools({
   onDelete?: () => void;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
+  tools: ReturnType<typeof useCanvasInteraction>["tools"];
+  onSaveWorkflow?: () => void;
   children?: ReactNode;
 }) {
   const back = useAppStore((state) => state.setCanvasId);
   const toggleLabel = inspectorOpen ? "收起属性面板" : "展开属性面板";
+  usePageCommands([
+    { label: "保存为工作流", Icon: LayersIcon, run: () => onSaveWorkflow?.(), disabled: !onSaveWorkflow },
+    { label: tools.marquee ? "关闭框选工具" : "开启框选工具", Icon: FrameIcon, run: tools.toggleMarquee, detail: "M" },
+    { label: tools.magnet ? "关闭节点吸附" : "开启节点吸附", Icon: FrameIcon, run: tools.toggleMagnet, detail: "S", terms: "辅助线" },
+    { label: toggleLabel, Icon: SidebarIcon, run: onToggleInspector },
+  ]);
   return (
     <div className="large-ui pointer-events-none absolute inset-x-4 top-4 z-30 flex items-start justify-between gap-3">
       <div role="group" aria-label="节点工具" className="canvas-dock shrink-0">
-        <button type="button" className="canvas-tool" title="返回画布库" aria-label="返回画布库" onClick={() => back(null)}>
-          <ArrowLeftIcon className="size-4" />
+        <button type="button" className="canvas-tool exit-canvas w-auto gap-1.5 px-2 text-xs font-medium" title="退出画布，返回画布库" aria-label="返回画布库" onClick={() => back(null)}>
+          <ArrowLeftIcon className="size-4" /><span>退出画布</span>
         </button>
         <span className="canvas-divider" />
         <Button variant="primary" size="sm" onClick={onAdd} data-node-picker aria-expanded={adding}>
           <PlusIcon className="size-4" />添加节点
         </Button>
+        <span className="canvas-divider" />
+        <button type="button" className="canvas-tool" title="框选工具 (M) · 拖动空白处框选" aria-label="框选工具" aria-pressed={tools.marquee} onClick={tools.toggleMarquee}>
+          <Mark path="M3 7V4a1 1 0 0 1 1-1h3m4 0h2m4 0h3a1 1 0 0 1 1 1v3M3 11v2m18-2v1M3 17v3a1 1 0 0 0 1 1h3m4 0h1m1-8 8 3-3 2-2 3z" />
+        </button>
+        <button type="button" className="canvas-tool" title="节点吸附 (S) · 按住 Alt 临时关闭" aria-label="节点吸附" aria-pressed={tools.magnet} onClick={tools.toggleMagnet}>
+          <Mark path="M4 4h5v10a3 3 0 1 0 6 0V4h5v10a8 8 0 0 1-16 0zM4 8h5m6 0h5" />
+        </button>
+        <button type="button" className="canvas-tool" title="工作流模板库" aria-label="工作流模板库" onClick={openWorkflowLibrary}>
+          <LayersIcon className="size-4" />
+        </button>
+        {onSaveWorkflow && !children && <button type="button" className="canvas-tool" title="将选中节点保存为工作流" aria-label="保存为工作流" onClick={onSaveWorkflow}>
+          <Mark path="M5 21V5q0-2 2-2h10q2 0 2 2v16l-7-4zM9 10h6m-3-3v6" />
+        </button>}
         <span className="canvas-divider" />
         <button type="button" className="canvas-tool" title="撤销 (⌘/Ctrl + Z)" aria-label="撤销" onClick={onUndo} disabled={!canUndo}>
           <Mark path={undoPath} />
@@ -61,6 +87,9 @@ export function CanvasTools({
         </button>
       </div>
       <div className="canvas-dock min-w-0">
+        {workflow}
+        <span className="canvas-divider" />
+        <CommandLauncher compact />
         <CanvasSearch canvasId={canvasId} onLocate={onLocate} beforeSearch={beforeSearch} />
         <span className="canvas-divider" />
         <button type="button" className="canvas-tool" title={toggleLabel} aria-label={toggleLabel} aria-expanded={inspectorOpen} onClick={onToggleInspector}>
