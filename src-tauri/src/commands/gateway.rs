@@ -78,9 +78,22 @@ pub async fn gateway_generate_image(
         })
         .await?;
 
-    let output = gateway::generate_image(&runtime.config, &key, &input).await?;
+    let emit = state.emit.clone();
+    let on_progress = move |progress: gateway::ImageProgress| {
+        let payload = serde_json::to_value(progress).unwrap_or(serde_json::Value::Null);
+        emit("gateway-image-progress", payload);
+    };
+    let progress_sink: &(dyn Fn(gateway::ImageProgress) + Send + Sync) = &on_progress;
+    let output = gateway::generate_image(&runtime.config, &key, &input, Some(progress_sink)).await?;
     if output.images.is_empty() {
         return Err(AppError::Validation("生图任务已完成，但没有返回图片".into()));
+    }
+
+    if let Ok(payload) = serde_json::to_value(gateway::ImageProgress::new(
+        "saving",
+        format!("正在保存 {} 张图片到素材库…", output.images.len()),
+    )) {
+        (state.emit)("gateway-image-progress", payload);
     }
 
     let task_ref = output.task_id.clone().unwrap_or_else(new_id);
@@ -111,9 +124,18 @@ pub async fn gateway_generate_image(
     for relative in relative_paths {
         let pid = project_id.clone();
         let job_ref = safe_task.clone();
+        let root_clone = root.clone();
+        let rel_clone = relative.clone();
+        // ffprobe / 缩略图生成属于重 I/O，放在数据库锁外执行。
+        let row = tauri::async_runtime::spawn_blocking(move || {
+            assets_service::prepare_generated(&root_clone, &pid, &job_ref, &rel_clone)
+        })
+        .await
+        .map_err(|err| AppError::Internal(format!("后台任务执行失败：{err}")))??;
+        let root_clone = root.clone();
         let asset = state
             .db
-            .call(move |conn| assets_service::register_generated(conn, &pid, &job_ref, &relative))
+            .call(move |conn| assets_service::insert_prepared_row(conn, &root_clone, row))
             .await?;
         assets.push(asset);
     }

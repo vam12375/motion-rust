@@ -30,8 +30,10 @@ pub const PROVIDER_ID: &str = "tokon";
 const KEY_ACCOUNT: &str = "tokon.apiKey";
 const DEFAULT_BASE_URL: &str = "https://tokon.tech";
 
-const IMAGE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const IMAGE_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const IMAGE_POLL_TIMEOUT: Duration = Duration::from_secs(240);
+/// 下载生成结果时单次读取允许的最长静默时间：慢速但持续传输的连接不会被误杀。
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const VIDEO_CONCURRENCY: usize = 2;
 const VIDEO_POLL_INTERVAL_MS: u64 = 4000;
 
@@ -141,6 +143,72 @@ pub struct GeneratedImage {
 pub struct ImageGenerationOutput {
     pub task_id: Option<String>,
     pub images: Vec<GeneratedImage>,
+}
+
+/// 生图过程的进度事件，经 Tauri 事件 `gateway-image-progress` 推送给前端。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageProgress {
+    pub stage: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downloaded_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub percent: Option<f64>,
+    pub elapsed_ms: u64,
+}
+
+impl ImageProgress {
+    pub fn new(stage: &str, message: impl Into<String>) -> Self {
+        Self {
+            stage: stage.to_string(),
+            message: message.into(),
+            task_id: None,
+            status: None,
+            progress: None,
+            downloaded_bytes: None,
+            total_bytes: None,
+            percent: None,
+            elapsed_ms: 0,
+        }
+    }
+
+    pub fn with_task_id(mut self, task_id: Option<&str>) -> Self {
+        self.task_id = task_id.map(str::to_string);
+        self
+    }
+
+    pub fn with_status(mut self, status: Option<&str>) -> Self {
+        self.status = status
+            .map(str::trim)
+            .filter(|status| !status.is_empty())
+            .map(str::to_string);
+        self
+    }
+}
+
+pub type ImageProgressSink<'a> = &'a (dyn Fn(ImageProgress) + Send + Sync);
+
+struct ImageProgressState<'a> {
+    sink: Option<ImageProgressSink<'a>>,
+    started: Instant,
+}
+
+impl ImageProgressState<'_> {
+    fn emit(&self, mut progress: ImageProgress) {
+        if let Some(sink) = self.sink {
+            progress.elapsed_ms = self.started.elapsed().as_millis() as u64;
+            sink(progress);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -330,6 +398,12 @@ fn http_client(timeout: Duration) -> AppResult<reqwest::Client> {
         .timeout(timeout)
         .build()
         .map_err(|err| AppError::Internal(format!("HTTP 客户端初始化失败：{err}")))
+}
+
+/// 下载结果文件（图片/视频可能较大且中转站带宽有限）使用独立客户端：
+/// 总时长放宽，真正的超时由逐块读取时的 `DOWNLOAD_IDLE_TIMEOUT` 判断。
+fn download_client() -> AppResult<reqwest::Client> {
+    http_client(Duration::from_secs(1800))
 }
 
 fn failure_for_status(status: u16, body: &str) -> ProviderFailure {
@@ -843,18 +917,79 @@ fn guess_image_extension(content_type: Option<&str>, url: Option<&str>) -> &'sta
     "png"
 }
 
-async fn fetch_url_bytes(
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    let value = bytes as f64;
+    if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn download_progress_event(
+    task_id: Option<&str>,
+    index: usize,
+    count: usize,
+    received: u64,
+    total: Option<u64>,
+) -> ImageProgress {
+    let percent = total
+        .filter(|total| *total > 0)
+        .map(|total| (received as f64 / total as f64 * 100.0).clamp(0.0, 100.0));
+    let prefix = if count > 1 {
+        format!("正在下载第 {}/{} 张图片…", index + 1, count)
+    } else {
+        "正在下载生成结果…".to_string()
+    };
+    let message = match (percent, total) {
+        (Some(percent), Some(total)) => format!(
+            "{prefix} {}%（{} / {}）",
+            percent.round() as i64,
+            format_bytes(received),
+            format_bytes(total)
+        ),
+        _ => format!("{prefix} {}", format_bytes(received)),
+    };
+    let mut event = ImageProgress::new("downloading", message);
+    event.task_id = task_id.map(str::to_string);
+    event.downloaded_bytes = Some(received);
+    event.total_bytes = total;
+    event.percent = percent;
+    event
+}
+
+fn image_poll_message(status: &str, progress: Option<f64>) -> String {
+    match status {
+        "" | "queued" | "pending" | "submitted" | "created" => {
+            "任务已提交，等待模型开始生成…".to_string()
+        }
+        "running" | "processing" | "in_progress" | "generating" => match progress {
+            Some(fraction) => format!("模型生成中… {}%", (fraction * 100.0).round() as i64),
+            None => "模型生成中…".to_string(),
+        },
+        other => format!("模型处理中（{other}）…"),
+    }
+}
+
+/// 流式读取下载内容：慢速但持续传输不会被总时长超时打断，
+/// 超过 `DOWNLOAD_IDLE_TIMEOUT` 没有收到新数据才判定失败；同时按节流回报已下载字节数。
+async fn fetch_url_bytes<F: FnMut(u64, Option<u64>)>(
     client: &reqwest::Client,
     url: &str,
     bearer: Option<&str>,
+    mut on_progress: F,
 ) -> Result<(Vec<u8>, Option<String>), ProviderFailure> {
     let mut request = client.get(url);
     if let Some(token) = bearer {
         request = request.bearer_auth(token);
     }
-    let response = request
-        .send()
+    let mut response = tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, request.send())
         .await
+        .map_err(|_| ProviderFailure::new("network", "下载结果超时：60 秒内未收到响应"))?
         .map_err(|err| network_failure("下载结果", err))?;
     let status = response.status();
     let content_type = response
@@ -862,15 +997,35 @@ async fn fetch_url_bytes(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|err| network_failure("读取结果内容", err))?;
     if !status.is_success() {
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| network_failure("读取结果内容", err))?;
         let body = String::from_utf8_lossy(&bytes);
         return Err(failure_for_status(status.as_u16(), &body));
     }
-    Ok((bytes.to_vec(), content_type))
+    let total = response.content_length();
+    let mut bytes: Vec<u8> = Vec::with_capacity(total.unwrap_or(0).min(64 * 1024 * 1024) as usize);
+    let mut last_report = Instant::now();
+    loop {
+        let chunk = tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, response.chunk())
+            .await
+            .map_err(|_| {
+                ProviderFailure::new("network", "下载结果超时：60 秒内未收到新数据，请检查网络后重试")
+            })?
+            .map_err(|err| network_failure("读取结果内容", err))?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        bytes.extend_from_slice(&chunk);
+        if last_report.elapsed() >= Duration::from_millis(200) {
+            on_progress(bytes.len() as u64, total);
+            last_report = Instant::now();
+        }
+    }
+    on_progress(bytes.len() as u64, total);
+    Ok((bytes, content_type))
 }
 
 /* ------------------------------ 图片生成 ------------------------------ */
@@ -879,6 +1034,7 @@ pub async fn generate_image(
     config: &GatewayConfig,
     api_key: &str,
     input: &ImageGenInput,
+    on_progress: Option<ImageProgressSink<'_>>,
 ) -> AppResult<ImageGenerationOutput> {
     if api_key.trim().is_empty() {
         return Err(AppError::Validation("请先在设置中填写 API Key".into()));
@@ -897,7 +1053,14 @@ pub async fn generate_image(
         return Err(AppError::Validation("生图提示词不能为空".into()));
     }
 
+    let progress = ImageProgressState {
+        sink: on_progress,
+        started: Instant::now(),
+    };
+    progress.emit(ImageProgress::new("submitting", "正在提交生图任务…"));
+
     let client = http_client(Duration::from_secs(120))?;
+    let download = download_client()?;
     let mut payload = json!({ "model": model, "prompt": prompt });
     if let Some(size) = input.size.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
         payload["size"] = Value::String(size.to_string());
@@ -945,7 +1108,19 @@ pub async fn generate_image(
     // 有些渠道会同步返回结果，直接使用。
     let sync_status = extract_status(&submitted);
     if status_is_success(sync_status.as_str()) || !extract_image_candidates(&submitted).is_empty() {
-        let images = collect_images(&client, config, api_key, &submitted, task_id.as_deref()).await?;
+        progress.emit(
+            ImageProgress::new("downloading", "模型已返回结果，正在下载图片…")
+                .with_task_id(task_id.as_deref()),
+        );
+        let images = collect_images(
+            &download,
+            config,
+            api_key,
+            &submitted,
+            task_id.as_deref(),
+            &progress,
+        )
+        .await?;
         if !images.is_empty() {
             return Ok(ImageGenerationOutput { task_id, images });
         }
@@ -957,6 +1132,9 @@ pub async fn generate_image(
         ));
     };
 
+    progress.emit(
+        ImageProgress::new("polling", "任务已提交，等待模型生成…").with_task_id(Some(&task_id)),
+    );
     let deadline = Instant::now() + IMAGE_POLL_TIMEOUT;
     loop {
         if Instant::now() > deadline {
@@ -990,11 +1168,25 @@ pub async fn generate_image(
                 .unwrap_or_else(|| format!("生图任务失败（状态：{task_status}）"));
             return Err(AppError::Validation(message));
         }
+        let progress_fraction = extract_progress(&value);
         if status_is_success(&task_status)
             || (task_status.is_empty() && !extract_image_candidates(&value).is_empty())
             || !extract_image_candidates(&value).is_empty()
         {
-            let images = collect_images(&client, config, api_key, &value, Some(&task_id)).await?;
+            progress.emit(
+                ImageProgress::new("downloading", "模型已生成图片，正在下载结果…")
+                    .with_task_id(Some(&task_id))
+                    .with_status(Some(&task_status)),
+            );
+            let images = collect_images(
+                &download,
+                config,
+                api_key,
+                &value,
+                Some(&task_id),
+                &progress,
+            )
+            .await?;
             if !images.is_empty() {
                 return Ok(ImageGenerationOutput {
                     task_id: Some(task_id),
@@ -1002,6 +1194,14 @@ pub async fn generate_image(
                 });
             }
         }
+        let mut event = ImageProgress::new(
+            "polling",
+            image_poll_message(&task_status, progress_fraction),
+        )
+        .with_task_id(Some(&task_id))
+        .with_status(Some(&task_status));
+        event.progress = progress_fraction;
+        progress.emit(event);
     }
 }
 
@@ -1011,9 +1211,12 @@ async fn collect_images(
     api_key: &str,
     value: &Value,
     task_id: Option<&str>,
+    progress: &ImageProgressState<'_>,
 ) -> AppResult<Vec<GeneratedImage>> {
+    let candidates = extract_image_candidates(value);
+    let candidate_count = candidates.len().max(1);
     let mut images = Vec::new();
-    for (url, b64) in extract_image_candidates(value) {
+    for (index, (url, b64)) in candidates.into_iter().enumerate() {
         if let Some(b64) = b64 {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(b64.trim())
@@ -1025,7 +1228,17 @@ async fn collect_images(
             });
         } else if let Some(url) = url {
             let absolute = resolve_result_url(config, &url);
-            match fetch_url_bytes(client, &absolute, None).await {
+            let first = fetch_url_bytes(client, &absolute, None, |received, total| {
+                progress.emit(download_progress_event(
+                    task_id,
+                    index,
+                    candidate_count,
+                    received,
+                    total,
+                ));
+            })
+            .await;
+            match first {
                 Ok((bytes, content_type)) => images.push(GeneratedImage {
                     bytes,
                     content_type,
@@ -1033,7 +1246,17 @@ async fn collect_images(
                 }),
                 Err(first_error) => {
                     // 部分渠道需要带 Bearer 访问受保护的结果 URL。
-                    match fetch_url_bytes(client, &absolute, Some(api_key)).await {
+                    let second = fetch_url_bytes(client, &absolute, Some(api_key), |received, total| {
+                        progress.emit(download_progress_event(
+                            task_id,
+                            index,
+                            candidate_count,
+                            received,
+                            total,
+                        ));
+                    })
+                    .await;
+                    match second {
                         Ok((bytes, content_type)) => images.push(GeneratedImage {
                             bytes,
                             content_type,
@@ -1058,7 +1281,17 @@ async fn collect_images(
                 &config.base_url,
                 &format!("v1/images/generations/tasks/{task_id}/content/{index}"),
             );
-            match fetch_url_bytes(client, &url, Some(api_key)).await {
+            match fetch_url_bytes(client, &url, Some(api_key), |received, total| {
+                progress.emit(download_progress_event(
+                    Some(task_id),
+                    0,
+                    1,
+                    received,
+                    total,
+                ));
+            })
+            .await
+            {
                 Ok((bytes, content_type)) => images.push(GeneratedImage {
                     bytes,
                     content_type,
@@ -1346,7 +1579,9 @@ impl VideoProvider for TokonVideoProvider {
             ));
         };
         let happywan = is_happywan_style(&request.model, &runtime.config.video_api);
-        let client = http_client(Duration::from_secs(600))
+        let client = http_client(Duration::from_secs(30))
+            .map_err(|err| ProviderFailure::new("provider_unknown", err.to_string()))?;
+        let download = download_client()
             .map_err(|err| ProviderFailure::new("provider_unknown", err.to_string()))?;
 
         if let Some(parent) = output_path.parent() {
@@ -1364,12 +1599,15 @@ impl VideoProvider for TokonVideoProvider {
                 && let Some(video_url) = extract_video_url(&value)
             {
                 let absolute = resolve_result_url(&runtime.config, &video_url);
-                let bytes = match fetch_url_bytes(&client, &absolute, None).await {
+                let bytes = match fetch_url_bytes(&download, &absolute, None, |_, _| {}).await {
                     Ok((bytes, _)) => Some(bytes),
-                    Err(_) => match fetch_url_bytes(&client, &absolute, Some(&api_key)).await {
-                        Ok((bytes, _)) => Some(bytes),
-                        Err(_) => None,
-                    },
+                    Err(_) => {
+                        match fetch_url_bytes(&download, &absolute, Some(&api_key), |_, _| {}).await
+                        {
+                            Ok((bytes, _)) => Some(bytes),
+                            Err(_) => None,
+                        }
+                    }
                 };
                 if let Some(bytes) = bytes {
                     std::fs::write(output_path, bytes).map_err(|err| {
@@ -1385,26 +1623,10 @@ impl VideoProvider for TokonVideoProvider {
             &runtime.config.base_url,
             &format!("v1/videos/{remote_id}/content"),
         );
-        let response = client
-            .get(&download_url)
-            .bearer_auth(&api_key)
-            .send()
-            .await
-            .map_err(|err| network_failure("下载视频", err))?;
-        let status = response.status();
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|err| network_failure("读取视频内容", err))?;
-        if !status.is_success() {
-            let body = String::from_utf8_lossy(&bytes);
-            return Err(failure_for_status(status.as_u16(), &body));
-        }
+        let (bytes, content_type) =
+            fetch_url_bytes(&download, &download_url, Some(&api_key), |_, _| {})
+                .await
+                .map_err(|err| ProviderFailure::new("network", format!("下载视频失败：{}", err.message)))?;
         if content_type
             .as_deref()
             .is_some_and(|value| value.to_lowercase().contains("json"))
@@ -1414,7 +1636,8 @@ impl VideoProvider for TokonVideoProvider {
                 && let Some(video_url) = extract_video_url(&value)
             {
                 let absolute = resolve_result_url(&runtime.config, &video_url);
-                let (video_bytes, _) = fetch_url_bytes(&client, &absolute, Some(&api_key)).await?;
+                let (video_bytes, _) =
+                    fetch_url_bytes(&download, &absolute, Some(&api_key), |_, _| {}).await?;
                 std::fs::write(output_path, video_bytes).map_err(|err| {
                     ProviderFailure::new("provider_unknown", format!("写入视频文件失败：{err}"))
                 })?;
@@ -1574,5 +1797,57 @@ mod tests {
             guess_image_extension(None, Some("https://x.test/a.webp?sig=1")),
             "webp"
         );
+    }
+
+    #[test]
+    fn serializes_image_progress_events() {
+        let event = ImageProgress::new("downloading", "正在下载生成结果…")
+            .with_task_id(Some("task_1"))
+            .with_status(Some("succeeded"));
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["stage"], "downloading");
+        assert_eq!(value["message"], "正在下载生成结果…");
+        assert_eq!(value["taskId"], "task_1");
+        assert_eq!(value["status"], "succeeded");
+        assert_eq!(value["elapsedMs"], 0);
+        assert!(value.get("progress").is_none());
+        assert!(value.get("percent").is_none());
+
+        let empty_status = ImageProgress::new("polling", "等待中").with_status(Some("  "));
+        assert!(empty_status.status.is_none());
+    }
+
+    #[test]
+    fn formats_image_poll_and_download_progress() {
+        assert_eq!(
+            image_poll_message("queued", None),
+            "任务已提交，等待模型开始生成…"
+        );
+        assert_eq!(
+            image_poll_message("running", Some(0.42)),
+            "模型生成中… 42%"
+        );
+        assert_eq!(image_poll_message("running", None), "模型生成中…");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2 KB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
+
+        let event = download_progress_event(
+            Some("task_1"),
+            0,
+            2,
+            1024 * 1024,
+            Some(4 * 1024 * 1024),
+        );
+        assert_eq!(event.stage, "downloading");
+        assert_eq!(event.percent, Some(25.0));
+        assert_eq!(event.downloaded_bytes, Some(1024 * 1024));
+        assert_eq!(event.total_bytes, Some(4 * 1024 * 1024));
+        assert!(event.message.contains("第 1/2 张"), "{}", event.message);
+        assert!(event.message.contains("25%"), "{}", event.message);
+
+        let unknown_total = download_progress_event(None, 0, 1, 2048, None);
+        assert_eq!(unknown_total.percent, None);
+        assert!(unknown_total.message.contains("2 KB"), "{}", unknown_total.message);
     }
 }
