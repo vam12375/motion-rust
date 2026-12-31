@@ -1,4 +1,4 @@
-import { useEffect, type ComponentType } from "react";
+import { useEffect, useState, type ComponentType } from "react";
 import { CanvasHome } from "../features/canvas/CanvasHome";
 import { CanvasPage } from "../features/canvas/CanvasPage";
 import { StoryboardPage } from "../features/storyboard/StoryboardPage";
@@ -10,30 +10,15 @@ import { SettingsPage } from "../features/settings/SettingsPage";
 import { ThemeSwitch } from "../shared/ui/ThemeSwitch";
 import {
   ArrowLeftIcon,
-  AssetsIcon,
   SidebarIcon,
   FolderIcon,
   ChevronRightIcon,
-  BatchIcon,
-  CanvasIcon,
-  JobsIcon,
   LogoMark,
-  SettingsIcon,
-  StoryboardIcon,
-  TimelineIcon,
 } from "../shared/ui/icons";
-import { SECTIONS } from "./sections";
+import { CommandLauncher } from "./CommandLauncher";
+import { PageCommands, type PageCommand } from "./pageCommands";
+import { SECTIONS, SECTION_ICONS } from "./sections";
 import { useAppStore, type Section } from "./store";
-
-const SECTION_ICONS: Record<Section, ComponentType<{ className?: string }>> = {
-  canvas: CanvasIcon,
-  storyboard: StoryboardIcon,
-  batch: BatchIcon,
-  jobs: JobsIcon,
-  assets: AssetsIcon,
-  timeline: TimelineIcon,
-  settings: SettingsIcon,
-};
 
 const SECTION_PAGES: Record<Section, ComponentType> = {
   canvas: CanvasPage,
@@ -48,6 +33,7 @@ const SECTION_PAGES: Record<Section, ComponentType> = {
 const GROUPS = ["前期创作", "生成管理", "后期制作"];
 
 export function Workspace() {
+  const [commands] = useState(() => new Map<string, PageCommand[]>());
   const project = useAppStore((state) => state.currentProject);
   const section = useAppStore((state) => state.section);
   const setSection = useAppStore((state) => state.setSection);
@@ -57,7 +43,9 @@ export function Workspace() {
   const toggleSidebar = useAppStore((state) => state.toggleSidebar);
   const closeProject = useAppStore((state) => state.closeProject);
 
+  const fullCanvas = section === "canvas" && canvasId !== null;
   useEffect(() => {
+    if (fullCanvas) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || document.querySelector('[aria-modal="true"]')) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "b") {
@@ -67,11 +55,11 @@ export function Workspace() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [toggleSidebar]);
+  }, [toggleSidebar, fullCanvas]);
 
   if (!project) return null;
   const Page = SECTION_PAGES[section];
-  const fullCanvas = section === "canvas" && canvasId !== null;
+
   const toggleLabel = collapsed ? "展开侧边栏" : "收起侧边栏";
   const itemStyle = `flex h-10 w-full cursor-pointer items-center gap-3 rounded-lg text-[13px] font-medium text-fg-muted transition-colors hover:bg-base hover:text-fg aria-[current=page]:bg-accent/10 aria-[current=page]:font-semibold aria-[current=page]:text-accent ${collapsed ? "justify-center" : "px-3"}`;
 
@@ -94,8 +82,9 @@ export function Workspace() {
   };
 
   return (
+    <PageCommands.Provider value={commands}>
     <div className="flex h-full bg-base">
-      <aside className={`flex shrink-0 flex-col overflow-hidden border-r border-line bg-panel transition-[width] duration-200 ${collapsed ? "w-[60px]" : "w-[208px]"}`}>
+      {!fullCanvas && <aside className={`flex shrink-0 flex-col overflow-hidden border-r border-line bg-panel transition-[width] duration-200 ${collapsed ? "w-[60px]" : "w-[208px]"}`}>
         <div className={`flex h-15 shrink-0 items-center border-b border-line ${collapsed ? "justify-center" : "justify-between pr-3 pl-4"}`}>
           {!collapsed && (
             <div className="flex items-center gap-2 whitespace-nowrap">
@@ -109,6 +98,7 @@ export function Workspace() {
           </button>
         </div>
         <nav aria-label="项目工作区" className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-2.5 pt-3 whitespace-nowrap">
+          <CommandLauncher />
           <button type="button" onClick={closeProject} aria-label="所有项目" title="所有项目" className={itemStyle}>
             <ArrowLeftIcon className="size-4.5 shrink-0" />
             {!collapsed && "所有项目"}
@@ -121,7 +111,7 @@ export function Workspace() {
           ))}
         </nav>
         <div className="m-2.5 border-t border-line pt-2.5">{navItem("settings", "设置")}</div>
-      </aside>
+      </aside>}
 
       <main className="flex min-w-0 flex-1 flex-col">
         {!fullCanvas && (
@@ -141,10 +131,11 @@ export function Workspace() {
             </div>
           </header>
         )}
-        <div key={section} className={`min-h-0 flex-1 ${fullCanvas ? "overflow-hidden" : "overflow-y-auto"}`}>
+        <div key={fullCanvas ? canvasId : section} className={`min-h-0 flex-1 ${fullCanvas ? "overflow-hidden" : "overflow-y-auto"}`}>
           {section === "canvas" && !canvasId ? <CanvasHome /> : <Page />}
         </div>
       </main>
     </div>
+    </PageCommands.Provider>
   );
 }
