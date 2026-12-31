@@ -2211,6 +2211,49 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
       return canvasMeta(String(args.canvasId));
     case "canvas_viewport":
       return canvasViewport(String(args.canvasId), args.query as ViewportQuery);
+    case "canvas_has_node":
+      return canvasOf(String(args.canvasId)).nodes.some((entry) => entry.id === args.nodeId && entry.type === args.nodeType);
+    case "canvas_workflow_inputs": {
+      const graph = canvasOf(String(args.canvasId));
+      const ids = new Set(args.nodeIds as string[]);
+      for (const item of graph.nodes) {
+        if (typeof item.data.parentId === "string" && ids.has(item.data.parentId)) ids.add(item.id);
+      }
+      const incoming = new Map<string, string[]>();
+      for (const edge of graph.edges) {
+        const parents = incoming.get(edge.target) ?? [];
+        parents.push(edge.source);
+        incoming.set(edge.target, parents);
+      }
+      for (const target of ids) {
+        if (ids.size > 2000) fail("上游超过 2000 个节点，请缩小运行范围");
+        for (const source of incoming.get(target) ?? []) ids.add(source);
+      }
+      const outputs = new Set(graph.edges.filter((edge) => ids.has(edge.source)).map((edge) => edge.target));
+      for (const node of graph.nodes) {
+        if ((node.type === "image" || node.type === "video") && outputs.has(node.id)) ids.add(node.id);
+      }
+      if (ids.size > 2000) fail("上游超过 2000 个节点，请缩小运行范围");
+      return plain({ nodes: graph.nodes.filter((node) => ids.has(node.id)),
+        edges: graph.edges.filter((edge) => ids.has(edge.source) && ids.has(edge.target)) });
+    }
+    case "canvas_write_output": {
+      const graph = canvasOf(String(args.canvasId));
+      const node = graph.nodes.find((entry) => entry.id === args.nodeId);
+      if (!node) fail("回填目标已删除");
+      node.data = { ...node.data, ...plain(args.output as Record<string, unknown>) };
+      persist();
+      return;
+    }
+    case "canvas_selection_edges": {
+      const record = canvasOf(String(args.canvasId));
+      const ids = new Set(args.nodeIds as string[]);
+      const edges = record.edges.filter(({ source, target }) => args.includeExternal
+        ? ids.has(source) || ids.has(target)
+        : ids.has(source) && ids.has(target));
+      if (edges.length > (args.includeExternal ? 10000 : 5000)) fail("所选节点关联的连线过多，请缩小选区");
+      return plain(edges);
+    }
     case "canvas_search":
       return canvasSearch(
         String(args.canvasId),

@@ -174,6 +174,27 @@ fn canvas_storyboard_and_batch_commands_over_ipc() {
     assert_eq!(loaded["nodes"][1]["type"], "videoGen");
     assert_eq!(loaded["edges"].as_array().unwrap().len(), 1);
 
+    // 单个节点保存为工作流时不带外部连线，撤销删除时必须能找回它们。
+    for (ids, external, count) in [
+        (vec!["n1"], false, 0),
+        (vec!["n1"], true, 1),
+        (vec!["n2"], true, 1),
+        (vec!["n1", "n2"], true, 1),
+        (vec!["n1", "n2"], false, 1),
+    ] {
+        let res = get_ipc_response(
+            &webview,
+            request("canvas_selection_edges", json!({
+                "canvasId": canvas_id, "nodeIds": ids, "includeExternal": external
+            })),
+        ).unwrap();
+        let edges: Vec<Value> = res.deserialize().unwrap();
+        assert_eq!(edges.len(), count);
+        if count == 1 {
+            assert_eq!(edges[0], loaded["edges"][0]);
+        }
+    }
+
     // 分镜创建 → 批次创建 → 队列状态
     let res = get_ipc_response(
         &webview,

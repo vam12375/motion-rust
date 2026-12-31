@@ -157,26 +157,45 @@ pub fn load_nodes(conn: &Connection, canvas_id: &str) -> AppResult<Vec<CanvasNod
     Ok(nodes)
 }
 
+fn read_edge(row: &rusqlite::Row<'_>) -> rusqlite::Result<CanvasEdge> {
+    Ok(CanvasEdge {
+        id: row.get(0)?,
+        source: row.get(1)?,
+        source_handle: row.get(2)?,
+        target: row.get(3)?,
+        target_handle: row.get(4)?,
+        edge_type: row.get(5)?,
+    })
+}
+
+pub fn selection_edges(
+    conn: &Connection,
+    canvas: &CanvasSummary,
+    node_ids: &[String],
+    include_external: bool,
+    limit: usize,
+) -> AppResult<Vec<CanvasEdge>> {
+    // 精确查询选区。连接两端的条件都限定在本画布，独立于视口、采样和缩放。
+    let operator = if include_external { "OR" } else { "AND" };
+    let mut stmt = conn.prepare(&format!(
+        "WITH selected(id) AS MATERIALIZED (SELECT value FROM json_each(?3))
+         SELECT id, source_node_id, source_handle, target_node_id, target_handle, edge_type
+         FROM canvas_edges WHERE project_id = ?1 AND canvas_id = ?2
+           AND (source_node_id IN selected {operator} target_node_id IN selected)
+         LIMIT ?4"
+    ))?;
+    let ids = serde_json::to_string(node_ids).map_err(|err| AppError::Internal(err.to_string()))?;
+    let rows = stmt.query_map(params![canvas.project_id, canvas.id, ids, limit as i64], read_edge)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 pub fn load_edges(conn: &Connection, canvas_id: &str) -> AppResult<Vec<CanvasEdge>> {
     let mut stmt = conn.prepare(
         "SELECT id, source_node_id, source_handle, target_node_id, target_handle, edge_type
          FROM canvas_edges WHERE canvas_id = ?1 ORDER BY created_at ASC, id ASC",
     )?;
-    let rows = stmt.query_map(params![canvas_id], |row| {
-        Ok(CanvasEdge {
-            id: row.get(0)?,
-            source: row.get(1)?,
-            source_handle: row.get(2)?,
-            target: row.get(3)?,
-            target_handle: row.get(4)?,
-            edge_type: row.get(5)?,
-        })
-    })?;
-    let mut edges = Vec::new();
-    for row in rows {
-        edges.push(row?);
-    }
-    Ok(edges)
+    let rows = stmt.query_map(params![canvas_id], read_edge)?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 pub fn load_viewport(conn: &Connection, canvas_id: &str) -> AppResult<Option<Viewport>> {
@@ -490,21 +509,8 @@ fn query_edges_in_view(
         values.push(id.into());
     }
     values.push(limit.into());
-    let rows = edge_stmt.query_map(rusqlite::params_from_iter(values.iter()), |row| {
-        Ok(CanvasEdge {
-            id: row.get(0)?,
-            source: row.get(1)?,
-            source_handle: row.get(2)?,
-            target: row.get(3)?,
-            target_handle: row.get(4)?,
-            edge_type: row.get(5)?,
-        })
-    })?;
-    let mut edges = Vec::new();
-    for row in rows {
-        edges.push(row?);
-    }
-    Ok(edges)
+    let rows = edge_stmt.query_map(rusqlite::params_from_iter(values.iter()), read_edge)?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// 均匀采样节点摘要（概览/迷你地图），最多 `max_points` 个。

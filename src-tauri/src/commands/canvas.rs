@@ -2,7 +2,7 @@ use tauri::State;
 
 use crate::AppState;
 use crate::canvas::model::{
-    CanvasGraph, CanvasMeta, CanvasPatch, CanvasPatchResult, CanvasSearchHit, CanvasSummary,
+    CanvasEdge, CanvasGraph, CanvasMeta, CanvasPatch, CanvasPatchResult, CanvasSearchHit, CanvasSummary,
     CanvasViewportData, Viewport, ViewportQuery,
 };
 use crate::canvas::service;
@@ -104,6 +104,19 @@ pub async fn canvas_viewport(
 }
 
 #[tauri::command]
+pub async fn canvas_selection_edges(
+    state: State<'_, AppState>,
+    canvas_id: String,
+    node_ids: Vec<String>,
+    include_external: bool,
+) -> AppResult<Vec<CanvasEdge>> {
+    state
+        .db
+        .call(move |conn| service::selection_edges(conn, &canvas_id, &node_ids, include_external))
+        .await
+}
+
+#[tauri::command]
 pub async fn canvas_search(
     state: State<'_, AppState>,
     canvas_id: String,
@@ -163,4 +176,38 @@ pub async fn canvas_stress_seed(
         .db
         .call(move |conn| service::seed_stress(conn, &canvas_id, count))
         .await
+}
+
+#[tauri::command]
+pub async fn canvas_workflow_inputs(
+    state: State<'_, AppState>,
+    canvas_id: String,
+    node_ids: Vec<String>,
+) -> AppResult<CanvasGraph> {
+    state.db.call(move |conn| crate::canvas::workflow::inputs(conn, &canvas_id, &node_ids)).await
+}
+
+#[tauri::command]
+pub async fn canvas_write_output(
+    state: State<'_, AppState>,
+    canvas_id: String,
+    node_id: String,
+    output: serde_json::Value,
+) -> AppResult<()> {
+    state.db.call(move |conn| crate::canvas::workflow::write_output(conn, &canvas_id, &node_id, output)).await
+}
+
+#[tauri::command]
+pub async fn canvas_has_node(
+    state: State<'_, AppState>,
+    canvas_id: String,
+    node_id: String,
+    node_type: String,
+) -> AppResult<bool> {
+    state.db.call(move |conn| {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM canvas_nodes WHERE id=?1 AND canvas_id=?2 AND node_type=?3)",
+            rusqlite::params![node_id, canvas_id, node_type], |row| row.get(0),
+        )?)
+    }).await
 }

@@ -132,6 +132,14 @@ export const canvasApi = {
   meta: (canvasId: string) => invoke<CanvasMeta>("canvas_meta", { canvasId }),
   viewport: (canvasId: string, query: ViewportQuery) =>
     invoke<CanvasViewportData>("canvas_viewport", { canvasId, query }),
+  hasNode: (canvasId: string, nodeId: string, nodeType: string) =>
+    invoke<boolean>("canvas_has_node", { canvasId, nodeId, nodeType }),
+  workflowInputs: (canvasId: string, nodeIds: string[]) =>
+    invoke<CanvasGraph>("canvas_workflow_inputs", { canvasId, nodeIds }),
+  writeOutput: (canvasId: string, nodeId: string, output: Record<string, unknown>) =>
+    invoke<void>("canvas_write_output", { canvasId, nodeId, output }),
+  selectionEdges: (canvasId: string, nodeIds: string[], includeExternal: boolean) =>
+    invoke<GraphEdge[]>("canvas_selection_edges", { canvasId, nodeIds, includeExternal }),
   overview: (canvasId: string, maxPoints?: number) =>
     invoke<NodePoint[]>("canvas_overview", { canvasId, maxPoints: maxPoints ?? null }),
   search: (canvasId: string, query: string, limit?: number) =>

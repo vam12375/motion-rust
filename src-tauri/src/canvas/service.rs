@@ -243,6 +243,22 @@ pub fn viewport(
     repository::query_viewport(conn, canvas_id, &query)
 }
 
+/// 模板只保留内部连线，撤销删除需要所有关联连线。超出写入上限时不能返回截断的快照。
+pub fn selection_edges(
+    conn: &Connection,
+    canvas_id: &str,
+    node_ids: &[String],
+    include_external: bool,
+) -> AppResult<Vec<CanvasEdge>> {
+    let canvas = repository::get_canvas(conn, canvas_id)?;
+    let limit = if include_external { MAX_PATCH_EDGES } else { MAX_GRAPH_EDGES };
+    let edges = repository::selection_edges(conn, &canvas, node_ids, include_external, limit + 1)?;
+    if edges.len() > limit {
+        return Err(AppError::Validation("所选节点关联的连线过多，请缩小选区".into()));
+    }
+    Ok(edges)
+}
+
 /// 将生成结果的素材信息写回画布节点（节点 id 全局唯一，按项目校验归属）。
 pub fn attach_asset(
     conn: &Connection,
@@ -367,7 +383,19 @@ pub fn bulk_insert(
     canvas_id: &str,
     graph: &CanvasGraph,
 ) -> AppResult<CanvasPatchResult> {
-    let canvas = repository::get_canvas(conn, canvas_id)?;
+    let tx = conn.transaction()?;
+    let result = bulk_insert_in_transaction(&tx, canvas_id, graph)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+/// 允许项目还原时与其他画布、素材、时间线共用一个事务。
+pub(crate) fn bulk_insert_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    canvas_id: &str,
+    graph: &CanvasGraph,
+) -> AppResult<CanvasPatchResult> {
+    let canvas = repository::get_canvas(tx, canvas_id)?;
     let batch_ids = validate_graph_limits(
         &graph.nodes,
         &graph.edges,
@@ -380,10 +408,9 @@ pub fn bulk_insert(
         return Err(AppError::Validation("画布缩放比例无效".into()));
     }
 
-    let tx = conn.transaction()?;
     for edge in &graph.edges {
         for endpoint in [&edge.source, &edge.target] {
-            if !batch_ids.contains(endpoint.as_str()) && !node_exists(&tx, canvas_id, endpoint)? {
+            if !batch_ids.contains(endpoint.as_str()) && !node_exists(tx, canvas_id, endpoint)? {
                 return Err(AppError::Validation(format!(
                     "连线 {} 引用了不存在的节点：{endpoint}",
                     edge.id
@@ -393,16 +420,15 @@ pub fn bulk_insert(
     }
 
     for node in &graph.nodes {
-        repository::upsert_node(&tx, &canvas, node)?;
+        repository::upsert_node(tx, &canvas, node)?;
     }
     for edge in &graph.edges {
-        repository::upsert_edge(&tx, &canvas, edge)?;
+        repository::upsert_edge(tx, &canvas, edge)?;
     }
     if let Some(viewport) = &graph.viewport {
-        repository::save_viewport(&tx, canvas_id, viewport)?;
+        repository::save_viewport(tx, canvas_id, viewport)?;
     }
-    repository::touch_canvas(&tx, canvas_id)?;
-    tx.commit()?;
+    repository::touch_canvas(tx, canvas_id)?;
     Ok(CanvasPatchResult {
         nodes_upserted: graph.nodes.len(),
         nodes_deleted: 0,
@@ -506,6 +532,38 @@ mod tests {
             height: None,
             data: serde_json::json!({ "text": "hello" }),
         }
+    }
+
+    #[test]
+    fn workflow_reads_only_ancestors_and_merges_late_outputs() {
+        use crate::canvas::workflow::{inputs, write_output};
+        let (db, canvas_id, root) = setup();
+        let graph = CanvasGraph {
+            nodes: vec![node("a", "textGen"), node("b", "imageGen"), node("c", "videoGen"), node("d", "videoGen")],
+            edges: [("a", "b"), ("b", "c"), ("a", "d"), ("b", "a")].into_iter().map(|(source, target)| CanvasEdge {
+                id: format!("{source}-{target}"), source: source.into(), target: target.into(),
+                source_handle: None, target_handle: None, edge_type: "reference".into(),
+            }).collect(),
+            viewport: None,
+        };
+        db.with_conn(|conn| {
+            save(conn, &canvas_id, &graph)?;
+            let subgraph = inputs(conn, &canvas_id, &["c".into()])?;
+            assert_eq!(subgraph.nodes.len(), 3);
+            assert_eq!(subgraph.edges.len(), 3);
+            assert!(!subgraph.nodes.iter().any(|node| node.id == "d"));
+            let output = serde_json::json!({ "result": "回填", "text": "旧值", "history": [1,2,3,4,5,6,7,8,9] });
+            write_output(conn, &canvas_id, "a", output.clone())?;
+            let saved = load(conn, &canvas_id)?;
+            let data = &saved.nodes.iter().find(|node| node.id == "a").unwrap().data;
+            assert_eq!(data["text"], "hello");
+            assert_eq!(data["result"], "回填");
+            assert_eq!(data["history"][0], 2);
+            assert!(write_output(conn, &canvas_id, "b", output.clone()).is_err());
+            assert!(write_output(conn, &canvas_id, "gone", output).is_err());
+            Ok(())
+        }).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
