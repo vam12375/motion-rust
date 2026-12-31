@@ -6,8 +6,10 @@ import {
   type Asset,
 } from "../bridge/assets";
 
+type ThumbnailAsset = Pick<Asset, "id" | "name"> & Partial<Pick<Asset, "thumbnailDataUrl">>;
+
 /** 立即加载缩略图（用于画布节点、生成历史等已挂载即需显示的场景）。 */
-export function useAssetThumbnail(asset: Asset | null | undefined): string | null {
+export function useAssetThumbnail(asset: ThumbnailAsset | null | undefined): string | null {
   const [url, setUrl] = useState<string | null>(() => {
     if (!asset) return null;
     if (asset.thumbnailDataUrl) return asset.thumbnailDataUrl;
@@ -42,7 +44,7 @@ export function useAssetThumbnail(asset: Asset | null | undefined): string | nul
 }
 
 /** 进入视口（含 240px 预加载区域）后才请求缩略图，用于素材列表等长列表场景。 */
-export function useLazyAssetThumbnail(asset: Asset) {
+export function useLazyAssetThumbnail(asset: ThumbnailAsset) {
   const [element, setElement] = useState<Element | null>(null);
   const [shouldLoad, setShouldLoad] = useState(Boolean(asset.thumbnailDataUrl));
 
@@ -78,7 +80,7 @@ export function AssetThumbnail({
   className = "",
   fallback,
 }: {
-  asset: Asset;
+  asset: ThumbnailAsset;
   className?: string;
   fallback: ReactNode;
 }) {

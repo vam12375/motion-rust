@@ -176,7 +176,7 @@ export function Select({
   );
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
-    if (disabled) return;
+    if (disabled || event.nativeEvent.isComposing) return;
     const { key } = event;
 
     if (!open) {
@@ -243,8 +243,8 @@ export function Select({
 
   const sizeClass =
     size === "sm"
-      ? "h-9 rounded-xl px-2.5 text-xs"
-      : "h-10 rounded-xl px-3 text-[13px]";
+      ? "h-8 rounded-lg px-2.5 text-xs"
+      : "h-9 rounded-lg px-3 text-[13px]";
 
   const activeOption = open && activeIndex >= 0 ? options[activeIndex] : undefined;
 
@@ -267,7 +267,7 @@ export function Select({
         data-value={value}
         onClick={() => (open ? closePopup() : openPopup())}
         onKeyDown={onKeyDown}
-        className={`group flex w-full cursor-pointer items-center justify-between gap-2 border bg-base text-left outline-none transition-[border-color,box-shadow,background-color] duration-150 disabled:cursor-not-allowed disabled:opacity-50 ${sizeClass} ${
+        className={`group flex w-full cursor-pointer items-center justify-between gap-2 border bg-panel text-left outline-none transition-[border-color,box-shadow,background-color] duration-150 disabled:cursor-not-allowed disabled:opacity-50 ${sizeClass} ${
           open
             ? "border-accent/70 ring-2 ring-accent/15"
             : "border-[var(--color-field-border)] hover:border-[var(--color-field-border-hover)] focus-visible:border-accent/70 focus-visible:ring-2 focus-visible:ring-accent/15"
@@ -295,7 +295,7 @@ export function Select({
               data-select-popup="true"
               data-placement={position.placement}
               style={position.style}
-              className="select-popup fixed z-[80] flex flex-col overflow-y-auto overscroll-contain rounded-xl border border-line-strong bg-raised p-1 shadow-[var(--shadow-dialog)] outline-none"
+              className="select-popup fixed z-[80] flex flex-col overflow-y-auto overscroll-contain rounded-xl border border-line bg-raised p-1 shadow-[var(--shadow-float)] outline-none"
             >
               {options.length === 0 ? (
                 <div className="px-2.5 py-2 text-xs text-fg-subtle">暂无可选项</div>
@@ -323,7 +323,7 @@ export function Select({
                         option.disabled
                           ? "cursor-not-allowed opacity-40"
                           : isActive
-                            ? "bg-elevated text-fg"
+                            ? "bg-accent/10 text-fg"
                             : isSelected
                               ? "bg-elevated/60 text-fg"
                               : "text-fg-muted hover:bg-elevated/60 hover:text-fg"

@@ -22,26 +22,36 @@ function Svg({ children, ...props }: IconProps) {
 export function LogoMark({ className = "h-9 w-9" }: { className?: string }) {
   return (
     <svg viewBox="0 0 32 32" className={`shrink-0 ${className}`} aria-hidden="true">
-      <rect
-        x="1"
-        y="1"
-        width="30"
-        height="30"
-        rx="9"
-        fill="var(--color-panel)"
-        stroke="var(--color-line-strong)"
-        strokeWidth="1"
-      />
-      <path
-        d="M8.5 12.5V8.5h4M23.5 12.5V8.5h-4M8.5 19.5v4h4M23.5 19.5v4h-4"
-        fill="none"
-        stroke="var(--color-accent)"
-        strokeWidth="1.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <path d="M13.7 11.6v8.8l7.4-4.4z" fill="var(--color-accent)" />
+      <rect width="32" height="32" rx="9" fill="#5453ee" />
+      <path d="M4 22 10 9h4L8 22z" fill="#aab8ff" />
+      <path d="M10 22 16 9h4l-6 13z" fill="white" />
+      <path d="M16 22 21.4 10l6.4 10.5q.8 1.5-1 1.5z" fill="white" />
     </svg>
+  );
+}
+
+export function GridIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      {[4, 14].flatMap(x => [4, 14].map(y => <rect key={x*24+y} x={x} y={y} width="6" height="6" rx="1" />))}
+    </Svg>
+  );
+}
+
+export function ListIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M4 6h1m4 0h11M4 12h1m4 0h11M4 18h1m4 0h11" />
+    </Svg>
+  );
+}
+
+export function DriveIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2.5" y="12" width="19" height="7" rx="2" />
+      <path d="m2.8 13 3-7q.5-1 2-1h8.4q1.5 0 2 1l3 7M6 15.5h.1m3.5 0h.1" />
+    </Svg>
   );
 }
 

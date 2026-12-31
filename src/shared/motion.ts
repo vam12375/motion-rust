@@ -1,4 +1,4 @@
-import { createTimeline, stagger } from "animejs";
+import { createTimeline } from "animejs";
 import { useLayoutEffect, useRef } from "react";
 
 export function prefersReducedMotion(): boolean {
@@ -23,12 +23,12 @@ export function useReveal<T extends HTMLElement>(deps: unknown[] = []) {
     if (targets.length === 0) return;
 
     const timeline = createTimeline({
-      defaults: { duration: 720, ease: "outExpo" },
+      defaults: { duration: 260, ease: "outExpo" },
     });
     timeline.add(targets, {
       opacity: [0, 1],
-      translateY: [18, 0],
-      delay: stagger(55),
+      translateY: [5, 0],
+      delay: (_: unknown, index = 0) => Math.min(index, 5) * 24,
     });
 
     return () => {
