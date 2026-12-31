@@ -21,8 +21,9 @@ export const api = {
   projects: {
     list: () => invoke<Project[]>("projects_list"),
     get: (id: string) => invoke<Project>("project_get", { id }),
-    create: (input: CreateProjectInput) =>
-      invoke<Project>("project_create", { input }),
+    pickLocation: () => invoke<string | null>("project_pick_location"),
+    create: ({ parentDir, ...input }: CreateProjectInput) =>
+      invoke<Project>("project_create", { input, parentDir }),
     update: (id: string, input: UpdateProjectInput) =>
       invoke<Project>("project_update", { id, input }),
     remove: (id: string) => invoke<void>("project_delete", { id }),

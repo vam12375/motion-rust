@@ -26,18 +26,18 @@ const VERSION: u32 = 1;
 const MAX_MANIFEST: u64 = 256 * 1024 * 1024;
 
 /// 只清理本次操作以 create_dir 独占创建的目录。
-struct NewFolder {
+pub(super) struct NewFolder {
     path: PathBuf,
     keep: bool,
 }
 
 impl NewFolder {
-    fn create(path: PathBuf) -> AppResult<Self> {
+    pub(super) fn create(path: PathBuf) -> AppResult<Self> {
         fs::create_dir(&path)?;
         Ok(Self { path, keep: false })
     }
 
-    fn finish(mut self) -> PathBuf {
+    pub(super) fn finish(mut self) -> PathBuf {
         self.keep = true;
         self.path.clone()
     }

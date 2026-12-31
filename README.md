@@ -44,7 +44,7 @@
 
 | 模块 | 说明 |
 | --- | --- |
-| 项目 | 新建/编辑/删除项目，SQLite 持久化；项目目录内含 `assets/` 与 `exports/` |
+| 项目 | 新建时输入名称，可选择项目位置。画幅沿用「设置」中的默认值。「编辑项目」可查看路径、修改名称和画幅，改名不会移动文件夹。 |
 | 画布 | 10 种节点：文本、图片、视频、角色、场景、镜头、图片生成、视频生成、AI 文本、分组；双击/右键空白处快捷创建节点、拖入文件生成节点、右键节点复制/副本（保留连线）/删除、图片与视频节点显示真实缩略图；右上角搜索定位节点；底部生成器支持图片生成回填与视频任务入队，视频任务完成后结果自动回填到对应节点；节点颜色标签、生成历史缩略图切换、快捷键面板；多选后支持编组 / 取消编组、网格排列与左齐 / 顶齐对齐；AI 文本节点保留生成历史并可点击回看；可拖动连线表达参考关系；右侧 Inspector 编辑属性；⌘Z/⇧⌘Z 撤销重做，Delete 删除，⌘C/⌘V 复制粘贴；自动保存；大图模式支持 10 万级节点 |
 | 分镜 | 场景与镜头表，内联勾选批量提交；支持 CSV / JSON 导入与导出（按 `scene` 列自动匹配/创建场景） |
 | 批量生成 | 多行提示词 × 生成份数展开预览、模型/时长/画幅选择、每批最大任务数与花费上限、批次进度条、取消与重试 |
@@ -146,10 +146,11 @@ src-tauri/
 
 ## 本地数据
 
-- 数据库：`<app_data_dir>/motion.db`（macOS 下通常为 `~/Library/Application Support/com.motionrust.app/motion.db`）
+- 数据库位于 `<app_data_dir>/motion.db`，macOS 下通常为 `~/Library/Application Support/com.motionrust.app/motion.db`。当前配置下，`pnpm tauri dev` 与桌面安装版共用本机项目库，重启会保留已有项目和设置。
 - API Key：系统钥匙串（service `com.motionrust.app`，account `tokon.apiKey`）
-- 项目目录：`<app_data_dir>/projects/<project-id>/`，内含 `assets/imported/`、`assets/generated/`、`assets/thumbnails/` 与 `exports/`
-- 应用内的「设置」页可查看实际路径
+- 项目目录默认为 `<app_data_dir>/projects/<project-id>/`，可在「设置」中查看默认位置。桌面端新建项目时可另选位置，应用会在所选位置新建与项目同名的文件夹。如已存在，请更换名称或位置。
+- 项目目录内的 `assets/` 保存导入和生成的素材及缩略图，`exports/` 保存导出成片。请保留自选目录中的隐藏标识文件 `.motion-rust-<project-id>`，应用靠它确认目录归属。项目记录和画布仍保存在本机 SQLite 数据库中。迁移项目请使用「备份项目」和「从备份恢复」。
+- 删除项目会删除项目记录和画布。自选位置的项目文件夹会保留，默认位置的项目文件夹会一起删除。
 
 ## 外观主题
 

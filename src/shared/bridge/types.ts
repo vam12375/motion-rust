@@ -17,6 +17,7 @@ export interface Project {
 export interface CreateProjectInput {
   name: string;
   aspectRatio: string;
+  parentDir?: string;
 }
 
 export interface UpdateProjectInput {

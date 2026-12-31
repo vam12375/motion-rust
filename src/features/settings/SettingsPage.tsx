@@ -82,7 +82,7 @@ function Defaults() {
       </div>
       <div className="flex flex-col px-5 py-4">
         <h2 className="text-[15px] font-semibold">默认画幅</h2>
-        <p className="mt-1 text-xs text-fg-subtle">仅用于新建项目，创建时可以重新选择。</p>
+        <p className="mt-1 text-xs text-fg-subtle">新项目使用此画幅，之后可在「编辑项目」中调整。</p>
         <div role="group" aria-label="默认画幅" className="mt-4 grid flex-1 grid-cols-5 gap-2">
           {ASPECT_RATIOS.map((ratio) => {
             const active = ratio === current;
@@ -200,10 +200,10 @@ function AppInfo() {
         {[
           ["版本", appInfo?.version],
           ["数据目录", appInfo?.dataDir],
-          ["项目目录", appInfo?.projectsDir],
+          ["默认项目目录", appInfo?.projectsDir],
         ].map(([label, value]) => (
           <div key={label} className="flex items-baseline gap-3 py-2.5 text-xs">
-            <dt className="w-14 shrink-0 text-fg-muted">{label}</dt>
+            <dt className="w-20 shrink-0 text-fg-muted">{label}</dt>
             <dd className="font-mono break-all select-all">{value || "—"}</dd>
           </div>
         ))}

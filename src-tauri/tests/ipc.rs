@@ -28,8 +28,12 @@ fn request(cmd: &str, body: Value) -> InvokeRequest {
 }
 
 fn build_app() -> (tauri::App<tauri::test::MockRuntime>, std::path::PathBuf) {
-    motion_rust_lib::providers::registry::register_mock_for_tests();
     let temp = std::env::temp_dir().join(format!("motion-rust-ipc-{}", uuid::Uuid::new_v4()));
+    (app_at(&temp), temp)
+}
+
+fn app_at(temp: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
+    motion_rust_lib::providers::registry::register_mock_for_tests();
     let data_dir = temp.join("data");
     let projects_root = data_dir.join("projects");
     fs::create_dir_all(&projects_root).unwrap();
@@ -47,7 +51,7 @@ fn build_app() -> (tauri::App<tauri::test::MockRuntime>, std::path::PathBuf) {
         queue,
         emit,
     });
-    (app, temp)
+    app
 }
 
 /// 走真实 IPC 序列化路径，验证命令名、参数名与 camelCase DTO 对齐。
@@ -114,6 +118,67 @@ fn project_and_settings_commands_roundtrip_over_ipc() {
     assert!(projects.is_empty());
 
     fs::remove_dir_all(&temp).unwrap();
+}
+
+#[test]
+fn custom_project_location_survives_restart_and_preserves_files() {
+    let (app, temp) = build_app();
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let send = |cmd: &str, args: Value| get_ipc_response(&webview, request(cmd, args));
+    let parent = temp.join("自选位置");
+    fs::create_dir(&parent).unwrap();
+    let source = parent.join("保留.txt");
+    fs::write(&source, "hello").unwrap();
+    let args = json!({"parentDir": parent, "input": {"name": " 夜景 [01] ", "aspectRatio": "1:1"}});
+    let created: Value = send("project_create", args.clone())
+        .unwrap()
+        .deserialize()
+        .unwrap();
+    let root = parent.canonicalize().unwrap().join("夜景 [01]");
+    assert_eq!(created["rootDir"], json!(root));
+    assert!(root.join("assets").is_dir());
+    assert!(root.join("exports").is_dir());
+    let id = &created["id"];
+    let rows: Value = send(
+        "assets_import",
+        json!({"projectId": id, "sourcePaths": [source]}),
+    )
+    .unwrap()
+    .deserialize()
+    .unwrap();
+    let asset = std::path::Path::new(rows[0]["absolutePath"].as_str().unwrap());
+    assert!(asset.starts_with(root.join("assets/imported")));
+    assert!(app.asset_protocol_scope().is_allowed(asset));
+    assert!(!app.asset_protocol_scope().is_allowed(&source));
+    assert!(send("project_create", args).is_err());
+    assert_eq!(fs::read_to_string(asset).unwrap(), "hello");
+    drop(webview);
+    drop(app);
+
+    let app = app_at(&temp);
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let send = |cmd: &str, args: Value| get_ipc_response(&webview, request(cmd, args));
+    assert!(!app.asset_protocol_scope().is_allowed(asset));
+    let opened: Value = send("project_get", json!({"id":id}))
+        .unwrap()
+        .deserialize()
+        .unwrap();
+    assert_eq!(opened["rootDir"], created["rootDir"]);
+    assert!(app.asset_protocol_scope().is_allowed(asset));
+    assert!(
+        app.asset_protocol_scope()
+            .is_allowed(root.join("exports/movie.mp4"))
+    );
+    assert!(!app.asset_protocol_scope().is_allowed(&source));
+    send("project_delete", json!({"id":id})).unwrap();
+    assert!(send("project_get", json!({"id":id})).is_err());
+    assert_eq!(fs::read_to_string(asset).unwrap(), "hello");
+    assert_eq!(fs::read_to_string(source).unwrap(), "hello");
+    fs::remove_dir_all(temp).unwrap();
 }
 
 /// 验证画布、分镜、批次与队列命令可以通过 IPC 正常协作。

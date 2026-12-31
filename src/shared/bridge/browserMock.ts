@@ -1988,17 +1988,23 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
     case "project_get": {
       return plain(requireProject(String(args.id)));
     }
+    case "project_pick_location":
+      return "/browser-mock/Movies";
     case "project_create": {
       const input = args.input as { name: string; aspectRatio: string };
       const name = validateProjectName(input.name ?? "");
       validateAspectRatio(input.aspectRatio);
       const id = newId();
+      const rootDir = args.parentDir ? `${args.parentDir}/${name}` : `/browser-mock/projects/${id}`;
+      if (state.projects.some((project) => project.rootDir === rootDir)) {
+        fail("该位置已存在同名文件或文件夹，请更改项目名称或选择其他位置");
+      }
       const now = nowIso();
       const project: Project = {
         id,
         name,
         aspectRatio: input.aspectRatio,
-        rootDir: `/browser-mock/projects/${id}`,
+        rootDir,
         createdAt: now,
         updatedAt: now,
       };

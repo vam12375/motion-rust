@@ -52,8 +52,8 @@ interface AppStore {
 
   init: () => Promise<void>;
   refreshProjects: () => Promise<void>;
-  createProject: (input: CreateProjectInput) => Promise<boolean>;
-  updateProject: (id: string, input: UpdateProjectInput) => Promise<boolean>;
+  createProject: (input: CreateProjectInput) => Promise<void>;
+  updateProject: (id: string, input: UpdateProjectInput) => Promise<void>;
   deleteProject: (id: string) => Promise<boolean>;
   openProject: (id: string) => Promise<void>;
   closeProject: () => void;
@@ -125,10 +125,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
         section: "canvas",
         canvasId: null,
       }));
-      return true;
-    } catch (err) {
-      set({ error: errorMessage(err) });
-      return false;
     } finally {
       set({ busy: false });
     }
@@ -143,10 +139,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
         currentProject:
           state.currentProject?.id === id ? updated : state.currentProject,
       }));
-      return true;
-    } catch (err) {
-      set({ error: errorMessage(err) });
-      return false;
     } finally {
       set({ busy: false });
     }

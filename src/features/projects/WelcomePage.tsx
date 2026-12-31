@@ -132,13 +132,12 @@ export function WelcomePage() {
       <ProjectFormDialog open={start !== null} mode="create" defaultAspectRatio={defaultRatio}
         onClose={() => setStart(null)}
         onSubmit={async (input) => {
-          const created = await createProject(input);
-          if (created && start) setSection(start);
-          return created;
+          await createProject(input);
+          if (start) setSection(start);
         }}
       />
       <ProjectFormDialog open={!!editing} mode="edit" initial={editing} defaultAspectRatio={defaultRatio}
-        onClose={() => setEditing(null)} onSubmit={async (input) => editing ? updateProject(editing.id, input) : false} />
+        onClose={() => setEditing(null)} onSubmit={async (input) => { if (editing) await updateProject(editing.id, input); }} />
       {transfer && <ProjectTransfer project={transfer === "restore" ? null : transfer} onClose={() => setTransfer(null)} />}
       <DeleteProjectDialog project={deleting} onClose={() => setDeleting(null)} onConfirm={deleteProject} />
     </div>

@@ -75,6 +75,7 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         commands::app::app_diagnostics,
         commands::projects::projects_list,
         commands::projects::project_get,
+        commands::projects::project_pick_location,
         commands::projects::project_create,
         commands::projects::project_update,
         commands::projects::project_delete,

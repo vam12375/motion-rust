@@ -38,6 +38,17 @@ pub fn list(conn: &Connection) -> AppResult<Vec<Project>> {
     Ok(projects)
 }
 
+pub(super) fn overlaps_project(conn: &Connection, path: &std::path::Path) -> AppResult<bool> {
+    let mut stmt = conn.prepare("SELECT root_dir FROM projects")?;
+    for root in stmt.query_map([], |row| row.get::<_, String>(0))? {
+        let root = std::path::PathBuf::from(root?);
+        if path.starts_with(&root) || root.starts_with(path) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn find(conn: &Connection, id: &str) -> AppResult<Option<Project>> {
     let sql = format!("SELECT {COLUMNS} FROM projects WHERE id = ?1");
     let project = conn
