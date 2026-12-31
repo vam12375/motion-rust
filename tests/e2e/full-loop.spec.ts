@@ -354,6 +354,14 @@ test.describe("浏览器 Mock 全流程", () => {
     await page.getByRole("button", { name: "从服务端获取模型列表" }).click();
     await expect(page.getByText("已从服务端获取 4 个模型")).toBeVisible();
 
+    // 模型选择器：自定义 Combobox 弹层（替代原生 datalist），可选择候选模型
+    await page.getByRole("combobox", { name: "生视频模型" }).click();
+    await expect(page.getByRole("listbox")).toBeVisible();
+    await page.getByRole("option", { name: /doubao-seedance-2\.0/ }).click();
+    await expect(page.getByRole("combobox", { name: "生视频模型" })).toHaveValue(
+      "doubao-seedance-2.0",
+    );
+
     // OpenAI 文本
     await page.getByRole("button", { name: "测试 OpenAI 文本" }).click();
     await expect(page.getByText(/OpenAI · gpt-5\.4-mini · \d+ms/)).toBeVisible();

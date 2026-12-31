@@ -12,7 +12,7 @@ export default defineConfig({
   reporter: [["list"]],
   use: {
     baseURL: "http://127.0.0.1:1420",
-    channel: "chrome",
+    channel: process.env.PLAYWRIGHT_CHANNEL ?? "chrome",
     headless: true,
     trace: "retain-on-failure",
   },
