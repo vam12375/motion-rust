@@ -43,6 +43,7 @@ interface AppStore {
   projects: Project[];
   currentProject: Project | null;
   section: Section;
+  jobsBatchId: string | null;
   /** 当前打开的画布 id；null 表示停留在画布库主页。 */
   canvasId: string | null;
   sidebarCollapsed: boolean;
@@ -56,7 +57,7 @@ interface AppStore {
   deleteProject: (id: string) => Promise<boolean>;
   openProject: (id: string) => Promise<void>;
   closeProject: () => void;
-  setSection: (section: Section) => void;
+  setSection: (section: Section, jobsBatchId?: string) => void;
   setCanvasId: (canvasId: string | null) => void;
   toggleSidebar: () => void;
   setSetting: (key: string, value: string) => Promise<boolean>;
@@ -83,6 +84,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   projects: [],
   currentProject: null,
   section: "canvas",
+  jobsBatchId: null,
   canvasId: null,
   sidebarCollapsed: initialSidebarCollapsed(),
   settings: {},
@@ -137,7 +139,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     try {
       const updated = await api.projects.update(id, input);
       set((state) => ({
-        projects: state.projects.map((item) => (item.id === id ? updated : item)),
+        projects: state.projects.map((item) => (item.id === id ? { ...item, ...updated } : item)),
         currentProject:
           state.currentProject?.id === id ? updated : state.currentProject,
       }));
@@ -178,9 +180,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
-  closeProject: () => set({ currentProject: null, canvasId: null }),
+  closeProject: () => {
+    set({ currentProject: null, canvasId: null, jobsBatchId: null });
+    void get().refreshProjects();
+  },
 
-  setSection: (section) => set({ section }),
+  setSection: (section, jobsBatchId) =>
+    set({ section, jobsBatchId: section === "jobs" ? jobsBatchId ?? null : null }),
 
   setCanvasId: (canvasId) => set({ canvasId }),
 
