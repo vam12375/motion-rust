@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { convertFileSrc } from "../../shared/bridge/runtime";
+import { browserMockEnabled, listenFileDrop } from "../../shared/bridge/runtime";
 import { useAppStore } from "../../app/store";
 import {
   assetsApi,
@@ -7,15 +7,21 @@ import {
   pickMediaFiles,
   type Asset,
 } from "../../shared/bridge/assets";
-import { timelineApi, type TimelineClip } from "../../shared/bridge/timeline";
-import { errorMessage } from "../../shared/format";
+import { timelineApi } from "../../shared/bridge/timeline";
+import { errorMessage, formatDateTime } from "../../shared/format";
 import { AssetThumbnail } from "../../shared/ui/AssetThumbnail";
 import { Button } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
+import { SearchInput, ViewSwitch } from "../../shared/ui/LibraryControls";
+import { createMediaClip } from "../timeline/clips";
+import { MediaPreview } from "./MediaPreview";
 import { Field } from "../../shared/ui/Field";
 import {
   AssetsIcon,
-  FrameIcon,
+  ImageIcon,
+  CheckIcon,
+  XIcon,
+  SearchIcon,
   MusicIcon,
   PencilIcon,
   PlayIcon,
@@ -38,15 +44,15 @@ type KindFilter = (typeof KIND_FILTERS)[number]["key"];
 
 function kindIcon(kind: string) {
   if (kind === "video") return VideoIcon;
-  if (kind === "image") return FrameIcon;
+  if (kind === "image") return ImageIcon;
   if (kind === "audio") return MusicIcon;
   return AssetsIcon;
 }
 
 function formatDuration(seconds: number): string {
   if (!seconds || seconds <= 0) return "—";
-  const minutes = Math.floor(seconds / 60);
-  const rest = Math.round(seconds % 60);
+  const minutes = Math.floor(Math.round(seconds) / 60);
+  const rest = Math.round(seconds) % 60;
   return `${minutes}:${String(rest).padStart(2, "0")}`;
 }
 
@@ -56,63 +62,59 @@ function sourceLabel(source: string): string {
   return "导入";
 }
 
-function uid(prefix: string): string {
-  const random =
-    typeof globalThis.crypto?.randomUUID === "function"
-      ? globalThis.crypto.randomUUID()
-      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  return `${prefix}-${random}`;
+function mediaDetails(asset: Asset): string {
+  const { width, height, fps, codec } = asset.mediaInfo;
+  return [
+    KIND_FILTERS.find((item) => item.key === asset.kind)?.label ?? "其他",
+    width && height ? `${width} × ${height}` : "",
+    fps > 0 && asset.kind === "video" ? `${Number(fps.toFixed(2))} fps` : "",
+    codec?.toUpperCase(),
+  ].filter(Boolean).join("  ·  ");
 }
 
-function PreviewDialog({
-  asset,
-  onClose,
-}: {
-  asset: Asset | null;
-  onClose: () => void;
-}) {
+function MediaStack() {
+  return (
+    <svg viewBox="0 0 192 110" className="h-28 w-48 text-accent" aria-hidden="true">
+      <g transform="rotate(-14 66 65)">
+        <rect x="20" y="23" width="89" height="72" rx="10" fill="var(--color-raised)" stroke="var(--color-line-strong)" />
+        <rect x="26" y="29" width="77" height="60" rx="6" fill="currentColor" opacity=".1" />
+        <circle cx="43" cy="44" r="6" fill="#faad65" />
+        <path d="M26 77 49 55 65 70 87 49 103 65V83Q103 89 97 89H32Q26 89 26 83Z" fill="currentColor" opacity=".35" />
+      </g>
+      <g transform="rotate(13 129 57)">
+        <rect x="90" y="22" width="80" height="72" rx="10" fill="var(--color-raised)" stroke="var(--color-line-strong)" />
+        <path d="M132 51v16m6-25v34m6-28v22m6-15v10m6-15v19m6-13v6" stroke="currentColor" strokeWidth="3" strokeLinecap="round" opacity=".65" />
+      </g>
+      <rect x="55" y="31" width="82" height="70" rx="11" fill="var(--color-raised)" stroke="var(--color-line-strong)" />
+      <rect x="60" y="36" width="72" height="60" rx="7" fill="currentColor" />
+      <path d="M90 56Q90 54 92 55L108 65Q110 66 108 67L92 77Q90 78 90 76Z" fill="var(--color-accent-ink)" />
+      <path d="M66 42H126M66 90H126" stroke="var(--color-accent-ink)" strokeWidth="4" strokeDasharray="6 5" opacity=".48" />
+    </svg>
+  );
+}
+
+function PreviewDialog({ asset, onClose }: { asset: Asset; onClose: () => void }) {
   return (
     <Dialog
-      open={asset !== null}
-      title={asset?.name ?? ""}
-      description={asset ? `${sourceLabel(asset.source)} · ${asset.relativePath}` : undefined}
+      open
+      title={asset.name}
+      description={mediaDetails(asset)}
       onClose={onClose}
       widthClass="max-w-3xl"
-      footer={
-        <Button variant="primary" onClick={onClose}>
-          关闭
-        </Button>
-      }
+      footer={<Button onClick={onClose}>关闭</Button>}
     >
-      {asset ? (
-        <div className="overflow-hidden rounded-xl border border-line bg-base">
-          {asset.kind === "video" ? (
-            <video
-              key={asset.id}
-              src={convertFileSrc(asset.absolutePath)}
-              controls
-              className="max-h-[55vh] w-full bg-black"
-            />
-          ) : asset.kind === "image" ? (
-            <img
-              src={convertFileSrc(asset.absolutePath)}
-              alt={asset.name}
-              className="max-h-[55vh] w-full object-contain"
-            />
-          ) : asset.kind === "audio" ? (
-            <div className="flex flex-col items-center gap-4 px-6 py-10">
-              <div className="flex h-16 w-16 items-center justify-center rounded-2xl border border-accent/30 bg-accent/10 text-accent">
-                <MusicIcon className="h-7 w-7" />
-              </div>
-              <audio src={convertFileSrc(asset.absolutePath)} controls className="w-full" />
-            </div>
-          ) : (
-            <div className="px-6 py-10 text-center text-xs text-fg-subtle">
-              该类型素材暂不支持预览
-            </div>
-          )}
-        </div>
-      ) : null}
+      <div className="flex h-[min(48vh,400px)] items-center justify-center overflow-hidden rounded-lg bg-[#11131b]">
+        <MediaPreview asset={asset} />
+      </div>
+      <div className="mt-4 flex flex-wrap items-center gap-2 text-xs text-fg-muted">
+        <span className="chip bg-base">{sourceLabel(asset.source)}</span>
+        {asset.mediaInfo.duration > 0 && <span className="num">{formatDuration(asset.mediaInfo.duration)}</span>}
+        <span>{formatDateTime(asset.createdAt)}</span>
+        {asset.tags.map((tag, index) => (
+          <span key={index} className="max-w-full truncate text-accent">#{tag}</span>
+        ))}
+      </div>
+      <p className="meta-text mt-2 break-all select-text text-fg-subtle">{asset.relativePath}</p>
     </Dialog>
   );
 }
@@ -124,7 +126,7 @@ function AssetEditDialog({
 }: {
   asset: Asset | null;
   onClose: () => void;
-  onSubmit: (id: string, name: string, tags: string[]) => Promise<boolean>;
+  onSubmit: (id: string, name: string, tags: string[]) => Promise<void>;
 }) {
   const [name, setName] = useState("");
   const [tags, setTags] = useState("");
@@ -150,9 +152,15 @@ function AssetEditDialog({
       .map((tag) => tag.trim())
       .filter(Boolean);
     setSubmitting(true);
-    const ok = await onSubmit(asset.id, name.trim(), tagList);
-    setSubmitting(false);
-    if (ok) onClose();
+    setLocalError(null);
+    try {
+      await onSubmit(asset.id, name.trim(), [...new Set(tagList)]);
+      onClose();
+    } catch (err) {
+      setLocalError(errorMessage(err));
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -165,13 +173,16 @@ function AssetEditDialog({
           <Button variant="ghost" onClick={onClose} disabled={submitting}>
             取消
           </Button>
-          <Button variant="primary" onClick={() => void submit()} disabled={submitting}>
+          <Button variant="primary" type="submit" form="asset-editor" disabled={submitting}>
             {submitting ? "保存中…" : "保存"}
           </Button>
         </>
       }
     >
-      <div className="space-y-4">
+      <form id="asset-editor" className="space-y-4" onSubmit={(event) => {
+        event.preventDefault();
+        if (!submitting) void submit();
+      }}>
         <Field label="名称">
           <input
             autoFocus
@@ -180,7 +191,7 @@ function AssetEditDialog({
             onChange={(event) => setName(event.target.value)}
           />
         </Field>
-        <Field label="标签（逗号分隔）" description="用逗号分隔多个标签，便于筛选与搜索。">
+        <Field label="标签" hint="用逗号分隔">
           <input
             className="input"
             value={tags}
@@ -188,8 +199,8 @@ function AssetEditDialog({
             onChange={(event) => setTags(event.target.value)}
           />
         </Field>
-        {localError ? <p className="text-xs text-danger">{localError}</p> : null}
-      </div>
+        {localError ? <p role="alert" className="text-xs text-danger">{localError}</p> : null}
+      </form>
     </Dialog>
   );
 }
@@ -203,6 +214,7 @@ export function AssetsPage() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [kindFilter, setKindFilter] = useState<KindFilter>("all");
+  const [view, setView] = useState<"grid" | "list">("grid");
   const [query, setQuery] = useState("");
   const [importing, setImporting] = useState(false);
   const [preview, setPreview] = useState<Asset | null>(null);
@@ -240,13 +252,15 @@ export function AssetsPage() {
     };
   }, [projectId, reload]);
 
-  const importFiles = async () => {
+  const importFiles = useCallback(async (dropped?: string[]) => {
     try {
       setImporting(true);
       setError(null);
-      const paths = await pickMediaFiles();
+      const paths = dropped ?? (await pickMediaFiles());
       if (paths.length === 0) return;
       const imported = await assetsApi.import(projectId, paths);
+      setQuery("");
+      setKindFilter("all");
       setNotice(`已导入 ${imported.length} 个素材`);
       await reload();
     } catch (err) {
@@ -254,21 +268,29 @@ export function AssetsPage() {
     } finally {
       setImporting(false);
     }
-  };
+  }, [projectId, reload]);
+
+  const canDrop = !importing && !editing && !deleting && !preview;
+  useEffect(() => {
+    if (!canDrop || browserMockEnabled()) return;
+    let disposed = false;
+    const listener = listenFileDrop((paths) => {
+      if (!disposed) void importFiles(paths);
+    }).catch(() => null);
+    return () => {
+      disposed = true;
+      void listener.then((unlisten) => unlisten?.());
+    };
+  }, [canDrop, importFiles]);
 
   const saveEdit = async (id: string, name: string, tags: string[]) => {
-    try {
-      await assetsApi.update(id, { name, tags });
-      await reload();
-      return true;
-    } catch (err) {
-      setError(errorMessage(err));
-      return false;
-    }
+    await assetsApi.update(id, { name, tags });
+    await reload();
   };
 
   const confirmDelete = async () => {
     if (!deleting) return;
+    setNotice(null);
     try {
       await assetsApi.remove(deleting.id);
       setDeleting(null);
@@ -281,39 +303,18 @@ export function AssetsPage() {
 
   const addToTimeline = async (asset: Asset) => {
     if (asset.kind !== "video" && asset.kind !== "audio") return;
+    setError(null);
+    setNotice(null);
     setTimelineBusy(asset.id);
     try {
       const loaded = await timelineApi.load(projectId);
-      const track = asset.kind === "video" ? "video" : "audio";
-      const trackClips = loaded.clips.filter((clip) => clip.track === track);
-      const startTime = trackClips.reduce(
-        (max, clip) => Math.max(max, clip.startTime + clip.duration),
-        0,
-      );
-      const duration =
-        asset.mediaInfo.duration > 0
-          ? Math.max(0.5, Math.min(60, asset.mediaInfo.duration))
-          : 5;
-      const clip: TimelineClip = {
-        id: uid("clip"),
-        projectId,
-        assetId: asset.id,
-        track,
-        startTime,
-        duration,
-        trimStart: 0,
-        transition: "none",
-        transitionDuration: 0.5,
-        textContent: null,
-        label: asset.name,
-        orderIndex: trackClips.length,
-      };
+      const clip = createMediaClip(asset, loaded.clips);
       await timelineApi.save(projectId, {
         settings: loaded.settings,
         clips: [...loaded.clips, clip],
       });
       setNotice(
-        `已将「${asset.name}」添加到时间线的${track === "video" ? "视频" : "音频"}轨`,
+        `已将「${asset.name}」添加到时间线的${clip.track === "video" ? "视频" : "音频"}轨`,
       );
     } catch (err) {
       setError(errorMessage(err));
@@ -334,61 +335,27 @@ export function AssetsPage() {
     });
   }, [assets, kindFilter, query]);
 
+  const list = view === "list";
+  const empty = assets.length === 0;
   return (
-    <div className="mx-auto max-w-[1180px] px-8 py-8">
-      <div className="flex items-end justify-between gap-4 border-b border-line pb-6">
-        <div>
-          <div className="eyebrow">Library</div>
-          <h2 className="mt-3 font-display text-5xl italic leading-none tracking-tight text-fg">
-            Assets
-          </h2>
-          <p className="mt-3 max-w-xl text-sm text-fg-muted">
-            管理角色参考、场景图、生成视频与导出结果。文件保存在项目目录内，记录内容哈希与媒体信息。
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button variant="secondary" size="sm" onClick={() => void reload()}>
-            <RefreshIcon className="h-3.5 w-3.5" />
-            刷新
-          </Button>
-          <Button variant="primary" size="sm" onClick={() => void importFiles()} disabled={importing}>
-            <UploadIcon className="h-3.5 w-3.5" />
-            {importing ? "导入中…" : "导入素材"}
-          </Button>
-        </div>
-      </div>
-
-      {error ? (
-        <div
-          role="alert"
-          className="mt-4 rounded-xl border border-danger/40 bg-danger/10 px-4 py-2.5 text-xs leading-relaxed text-danger"
-        >
-          {error}
-        </div>
-      ) : null}
-      {notice ? (
-        <div
-          role="status"
-          className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-success/40 bg-success/10 px-4 py-2.5 text-xs text-success"
-        >
-          <span>{notice}</span>
-          <button
-            type="button"
-            className="cursor-pointer underline underline-offset-2"
-            onClick={() => setNotice(null)}
-          >
-            知道了
-          </button>
-        </div>
-      ) : null}
-
-      <div className="mt-6 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap gap-1.5">
+    <div
+      className="flex min-h-full flex-col gap-5 px-5 py-6 xl:px-7"
+      onDragOver={(event) => {
+        if (event.dataTransfer.types.includes("Files")) event.preventDefault();
+      }}
+      onDrop={(event) => {
+        event.preventDefault();
+        if (canDrop && browserMockEnabled() && event.dataTransfer.files.length > 0) {
+          void importFiles(Array.from(event.dataTransfer.files, (file) => file.name));
+        }
+      }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex gap-1" role="group" aria-label="素材类型">
           {KIND_FILTERS.map((item) => {
-            const count =
-              item.key === "all"
-                ? assets.length
-                : assets.filter((asset) => asset.kind === item.key).length;
+            const count = item.key === "all"
+              ? assets.length
+              : assets.filter((asset) => asset.kind === item.key).length;
             const active = kindFilter === item.key;
             return (
               <button
@@ -396,147 +363,171 @@ export function AssetsPage() {
                 type="button"
                 aria-pressed={active}
                 onClick={() => setKindFilter(item.key)}
-                className={`num cursor-pointer rounded-full border px-3 py-1.5 text-xs transition-colors ${
+                className={`flex h-8 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-[13px] font-medium transition-colors xl:px-3 ${
                   active
-                    ? "border-accent/70 bg-accent/10 text-accent"
-                    : "border-line bg-panel text-fg-muted hover:border-line-strong hover:text-fg"
+                    ? "bg-accent/10 text-accent"
+                    : "text-fg-muted hover:bg-elevated hover:text-fg"
                 }`}
               >
                 {item.label}
-                <span className="ml-1.5 font-mono text-[11px] opacity-70">{count}</span>
+                <span className={`num text-xs ${active ? "" : "text-fg-subtle"}`}>{count}</span>
               </button>
             );
           })}
         </div>
-        <input
-          className="input w-56"
-          value={query}
-          placeholder="搜索名称或标签…"
-          aria-label="搜索素材"
-          onChange={(event) => setQuery(event.target.value)}
-        />
+        <div className="flex items-center gap-2">
+          <SearchInput
+            aria-label="搜索素材"
+            placeholder="搜索名称或标签"
+            value={query}
+            onChange={setQuery}
+            className="w-40 xl:w-50"
+          />
+          <ViewSwitch value={view} onChange={setView} />
+          <button type="button" className="icon-button" aria-label="刷新" title="刷新素材库" onClick={() => void reload()}>
+            <RefreshIcon className="size-4" />
+          </button>
+          <Button variant="primary" onClick={() => void importFiles()} disabled={importing}>
+            <UploadIcon className="size-4" />
+            {importing ? "导入中…" : "导入素材"}
+          </Button>
+        </div>
       </div>
 
-      {loading ? (
-        <div className="mt-6 rounded-2xl border border-line bg-panel px-6 py-12 text-center text-xs text-fg-subtle">
-          正在载入素材…
+      {error || notice ? (
+        <div
+          role={error ? "alert" : "status"}
+          className={`flex items-center gap-2 rounded-lg border py-1.5 pl-3 pr-1.5 text-xs ${
+            error ? "border-danger/30 bg-danger/5 text-danger" : "border-success/25 bg-success/5 text-success"
+          }`}
+        >
+          {!error && <CheckIcon className="size-4 shrink-0" />}
+          <span className="break-all">{error ?? notice}</span>
+          <button
+            type="button"
+            className="icon-button ml-auto"
+            aria-label="关闭提示"
+            onClick={() => { setError(null); setNotice(null); }}
+          >
+            <XIcon className="size-3.5" />
+          </button>
         </div>
+      ) : null}
+
+      {loading ? (
+        <div role="status" className="m-auto py-12 text-center text-sm text-fg-subtle">正在载入素材…</div>
       ) : visible.length === 0 ? (
-        <div className="grid-paper mt-6 flex flex-col items-center rounded-2xl border border-dashed border-line-strong px-8 py-16 text-center">
-          <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-accent/30 bg-accent/10 text-accent">
-            <AssetsIcon className="h-6 w-6" />
-          </div>
-          <h3 className="mt-4 text-base font-semibold text-fg">
-            {assets.length === 0 ? "素材库还是空的" : "没有匹配的素材"}
-          </h3>
-          <p className="mt-2 max-w-sm text-xs leading-relaxed text-fg-muted">
-            {assets.length === 0
-              ? "导入本机的视频、图片或音频，或从任务中心运行一个生成批次，结果会自动进入素材库。"
-              : "尝试更换筛选条件或搜索关键词。"}
+        <div className="flex min-h-80 flex-1 flex-col items-center justify-center rounded-xl border border-line bg-panel px-8 py-14 text-center">
+          {empty ? <MediaStack /> : <SearchIcon className="size-8 text-fg-subtle" />}
+          <h2 className="mt-5 text-lg font-semibold text-fg">
+            {empty ? "素材库还是空的" : "没有匹配的素材"}
+          </h2>
+          <p className="mt-2 text-[13px] leading-relaxed text-fg-muted">
+            {empty ? "拖入视频、图片或音频。生成的素材和导出的成片也会保存在这里。" : "试试其他关键词，或清除当前筛选条件。"}
           </p>
-          {assets.length === 0 ? (
-            <Button variant="primary" size="sm" className="mt-5" onClick={() => void importFiles()}>
-              <PlusIcon className="h-3.5 w-3.5" />
-              导入素材
+          {empty ? (
+            <Button className="mt-5" disabled={importing} onClick={() => void importFiles()}>
+              <PlusIcon className="size-4" />选择本地文件
             </Button>
-          ) : null}
+          ) : (
+            <Button className="mt-5" onClick={() => { setKindFilter("all"); setQuery(""); }}>
+              清除筛选
+            </Button>
+          )}
         </div>
       ) : (
-        <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
+        <div className={list
+          ? "divide-y divide-line overflow-hidden rounded-xl border border-line bg-panel"
+          : "grid grid-cols-[repeat(auto-fill,minmax(234px,1fr))] gap-4"}
+        >
           {visible.map((asset) => {
             const Icon = kindIcon(asset.kind);
+            const playable = asset.kind === "video" || asset.kind === "audio";
+            const PreviewIcon = playable ? PlayIcon : SearchIcon;
             return (
               <article
                 key={asset.id}
-                className="group flex flex-col overflow-hidden rounded-2xl border border-line bg-panel transition-colors hover:border-line-strong"
+                className={`flex min-w-0 transition-colors ${list
+                  ? "items-center gap-4 px-4 py-3 hover:bg-base/70"
+                  : "flex-col overflow-hidden rounded-xl border border-line bg-panel hover:border-line-strong"}`}
               >
                 <button
                   type="button"
                   onClick={() => setPreview(asset)}
-                  className="grid-paper relative flex h-40 cursor-pointer items-center justify-center overflow-hidden border-b border-line bg-base"
+                  className={`group relative flex shrink-0 cursor-pointer items-center justify-center overflow-hidden bg-elevated focus-visible:outline-offset-[-3px] ${list
+                    ? "h-[54px] w-24 rounded-md" : "aspect-video w-full border-b border-line"}`}
                   aria-label={`预览 ${asset.name}`}
                 >
                   <AssetThumbnail
                     asset={asset}
                     className="h-full w-full"
-                    fallback={
-                      <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-line bg-panel text-fg-subtle">
-                        <Icon className="h-5 w-5" />
-                      </div>
-                    }
+                    fallback={<Icon className={`text-accent transition-opacity group-hover:opacity-0 group-focus-visible:opacity-0 ${list ? "size-5" : "size-9"}`} />}
                   />
-                  <span className="chip absolute left-2.5 top-2 border-line bg-panel/85 text-fg-muted backdrop-blur-sm">
-                    {sourceLabel(asset.source)}
-                  </span>
-                  {asset.mediaInfo.duration > 0 ? (
-                    <span className="chip num absolute bottom-2 right-2.5 border-line bg-panel/85 text-fg-muted backdrop-blur-sm">
+                  {!list && (
+                    <span className="absolute top-2 left-2 flex items-center gap-1 rounded bg-black/55 px-1.5 py-1 text-[11px] leading-none text-white backdrop-blur-sm">
+                      <Icon className="size-3.5" />{sourceLabel(asset.source)}
+                    </span>
+                  )}
+                  {!list && asset.mediaInfo.duration > 0 && (
+                    <span className="absolute right-1.5 bottom-1.5 rounded bg-black/65 px-1.5 py-0.5 font-mono text-[11px] text-white">
                       {formatDuration(asset.mediaInfo.duration)}
                     </span>
-                  ) : null}
-                  <span className="absolute inset-0 flex items-center justify-center bg-black/25 opacity-0 transition-opacity group-hover:opacity-100">
-                    <span className="flex h-10 w-10 items-center justify-center rounded-full bg-accent text-accent-ink">
-                      <PlayIcon className="h-4 w-4" />
+                  )}
+                  <span className="absolute inset-0 flex items-center justify-center bg-black/30 opacity-0 transition-opacity hover:opacity-100 group-focus-visible:opacity-100">
+                    <span className="flex size-9 items-center justify-center rounded-full bg-black/55 text-white ring-1 ring-white/35">
+                      <PreviewIcon className="size-4" />
                     </span>
                   </span>
                 </button>
 
-                <div className="flex flex-1 flex-col gap-2.5 p-4">
-                  <div className="min-w-0">
-                    <h3 className="truncate text-sm font-medium text-fg">{asset.name}</h3>
-                    <p className="meta-text num mt-1 truncate text-fg-subtle">
-                      {asset.kind}
-                      {asset.mediaInfo.width > 0
-                        ? ` · ${asset.mediaInfo.width}×${asset.mediaInfo.height}`
-                        : ""}
-                      {asset.mediaInfo.fps > 0 ? ` · ${asset.mediaInfo.fps.toFixed(1)}fps` : ""}
-                    </p>
-                  </div>
-
-                  {asset.tags.length > 0 ? (
-                    <div className="flex flex-wrap gap-1">
-                      {asset.tags.map((tag) => (
-                        <span
-                          key={tag}
-                          className="rounded-full border border-line bg-base/60 px-2 py-0.5 text-[11px] leading-4 text-fg-muted"
+                <div className={`min-w-0 flex-1 ${list ? "" : "p-3.5"}`}>
+                  <h3 title={asset.name} className="truncate text-sm font-semibold text-fg">{asset.name}</h3>
+                  <p className="num mt-1 truncate text-xs text-fg-subtle" title={mediaDetails(asset)}>
+                    {mediaDetails(asset)}
+                    {list && asset.mediaInfo.duration > 0 && ` · ${formatDuration(asset.mediaInfo.duration)}`}
+                  </p>
+                  {asset.tags.length > 0 && (
+                    <div className="mt-2 flex gap-1.5 overflow-hidden">
+                      {asset.tags.slice(0, 3).map((tag, index) => (
+                        <button
+                          key={index}
+                          type="button"
+                          title={tag}
+                          onClick={() => setQuery(tag)}
+                          className="cursor-pointer truncate rounded-md bg-elevated/65 px-1.5 py-0.5 text-[11px] text-fg-muted hover:text-accent"
                         >
-                          {tag}
-                        </span>
+                          #{tag}
+                        </button>
                       ))}
+                      {asset.tags.length > 3 && <span className="text-xs text-fg-subtle">+{asset.tags.length - 3}</span>}
                     </div>
-                  ) : null}
-
-                  <div className="mt-auto flex items-center gap-1 pt-1.5">
-                    {(asset.kind === "video" || asset.kind === "audio") ? (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={timelineBusy === asset.id}
-                        onClick={() => void addToTimeline(asset)}
-                      >
-                        {timelineBusy === asset.id ? "添加中…" : "加入时间线"}
-                      </Button>
-                    ) : (
-                      <Button variant="secondary" size="sm" onClick={() => setPreview(asset)}>
-                        预览
-                      </Button>
-                    )}
-                    <button
-                      type="button"
-                      aria-label="编辑素材"
-                      onClick={() => setEditing(asset)}
-                      className="ml-auto cursor-pointer rounded-full p-1.5 text-fg-subtle transition-colors hover:bg-elevated hover:text-fg"
-                    >
-                      <PencilIcon className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label="删除素材"
-                      onClick={() => setDeleting(asset)}
-                      className="cursor-pointer rounded-full p-1.5 text-fg-subtle transition-colors hover:bg-elevated hover:text-danger"
-                    >
-                      <TrashIcon className="h-3.5 w-3.5" />
-                    </button>
+                  )}
+                </div>
+                {list && (
+                  <div className="text-right text-xs text-fg-muted">
+                    {sourceLabel(asset.source)}
+                    <p className="num mt-1 text-fg-subtle">{formatDateTime(asset.createdAt)}</p>
                   </div>
+                )}
+                <div className={`flex items-center gap-1 ${list ? "w-48" : "border-t border-line px-3 py-2.5"}`}>
+                  {playable ? (
+                    <Button
+                      size="sm"
+                      disabled={timelineBusy !== null}
+                      onClick={() => void addToTimeline(asset)}
+                    >
+                      <PlusIcon className="size-3.5" />
+                      {timelineBusy === asset.id ? "添加中…" : "加入时间线"}
+                    </Button>
+                  ) : (
+                    <Button size="sm" onClick={() => setPreview(asset)}>预览</Button>
+                  )}
+                  <button type="button" title="编辑素材" aria-label="编辑素材" onClick={() => setEditing(asset)} className="icon-button ml-auto">
+                    <PencilIcon className="size-3.5" />
+                  </button>
+                  <button type="button" title="删除素材" aria-label="删除素材" onClick={() => setDeleting(asset)} className="icon-button hover:bg-danger/10 hover:text-danger">
+                    <TrashIcon className="size-3.5" />
+                  </button>
                 </div>
               </article>
             );
@@ -544,26 +535,21 @@ export function AssetsPage() {
         </div>
       )}
 
-      <PreviewDialog asset={preview} onClose={() => setPreview(null)} />
+      {preview && <PreviewDialog asset={preview} onClose={() => setPreview(null)} />}
       <AssetEditDialog asset={editing} onClose={() => setEditing(null)} onSubmit={saveEdit} />
-
       <Dialog
         open={deleting !== null}
         title="删除素材"
         onClose={() => setDeleting(null)}
         footer={
           <>
-            <Button variant="ghost" onClick={() => setDeleting(null)}>
-              取消
-            </Button>
-            <Button variant="danger" onClick={() => void confirmDelete()}>
-              删除素材
-            </Button>
+            <Button variant="ghost" onClick={() => setDeleting(null)}>取消</Button>
+            <Button variant="danger" onClick={() => void confirmDelete()}>删除素材</Button>
           </>
         }
       >
-        <p className="text-sm leading-relaxed text-fg-muted">
-          将删除「{deleting?.name}」及其项目目录内的文件。若素材仍被时间线或画布节点引用，需先解除引用后才能删除。此操作无法撤销。
+        <p className="break-all text-sm leading-relaxed text-fg-muted">
+          将永久删除「{deleting?.name}」及其项目文件。若时间线或画布正在使用此素材，请先解除引用。
         </p>
       </Dialog>
     </div>
