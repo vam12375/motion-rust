@@ -1982,7 +1982,7 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
     /* ---- app / projects / settings ---- */
     case "app_info":
       return {
-        version: "0.1.0-browser-mock",
+        version: "0.2.0-browser-mock",
         dataDir: "/browser-mock/data",
         projectsDir: "/browser-mock/projects",
       };
