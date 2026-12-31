@@ -77,7 +77,9 @@ export function listen<T>(event: string, handler: (payload: T) => void): () => v
 function emit(event: string, payload: unknown): void {
   const set = listeners.get(event);
   if (!set) return;
-  for (const handler of [...set]) {
+  // 回调可能取消或重新订阅。本次派发只通知开始时的监听器。
+  const snapshot = [...set];
+  for (const handler of snapshot) {
     try {
       handler(payload);
     } catch (err) {
@@ -245,7 +247,7 @@ function loadState(): MockState {
     if (!raw) return emptyState();
     const parsed = JSON.parse(raw) as Partial<MockState>;
     const state: MockState = { ...emptyState(), ...parsed };
-    state.gateway = { ...defaultGateway(), ...(state.gateway ?? {}) };
+    state.gateway = { ...defaultGateway(), ...state.gateway };
     state.canvases ??= {};
     state.projects ??= [];
     state.settings ??= {};
@@ -393,7 +395,7 @@ function displayNameFromPath(path: string): string {
 }
 
 function sanitizeFilename(name: string): string {
-  const cleaned = name.replace(/[\u0000-\u001f\u007f/\\:*?"<>|]/g, "_").trim().replace(/^\.+|\.+$/g, "");
+  const cleaned = name.replace(/[\p{Cc}/\\:*?"<>|]/gu, "_").trim().replace(/^\.+|\.+$/g, "");
   return cleaned.slice(0, 80) || "未命名";
 }
 
@@ -2569,7 +2571,7 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
       const projectId = String(args.projectId);
       const groupName = typeof args.groupName === "string" ? args.groupName.trim() : undefined;
       const favorite = typeof args.favorite === "boolean" ? args.favorite : undefined;
-      if (groupName && ([...groupName].length > 40 || /[\x00-\x1f\x7f]/.test(groupName))) {
+      if (groupName && ([...groupName].length > 40 || /\p{Cc}/u.test(groupName))) {
         fail("分组名最多 40 个字符，不能包含控制字符");
       }
       const rows = (args.ids as string[]).map((id) => findAsset(id).asset);
