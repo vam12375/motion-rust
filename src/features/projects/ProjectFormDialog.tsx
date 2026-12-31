@@ -51,6 +51,7 @@ export function ProjectFormDialog({
   }, [open, initial, defaultAspectRatio]);
 
   const handleSubmit = async () => {
+    if (submitting) return;
     const trimmed = name.trim();
     if (!trimmed) {
       setLocalError("请输入项目名称");
@@ -77,7 +78,7 @@ export function ProjectFormDialog({
           ? "项目数据与素材默认保存在本机应用数据目录。"
           : "修改项目名称或画幅，不会影响已有素材文件。"
       }
-      onClose={onClose}
+      onClose={() => { if (!submitting) onClose(); }}
       widthClass="max-w-lg"
       footer={
         <>
@@ -100,11 +101,12 @@ export function ProjectFormDialog({
           void handleSubmit();
         }}
       >
-        <Field label="项目名称">
+        <Field label="项目名称" hint={`${name.length}/80`}>
           <input
             autoFocus
             value={name}
-            onChange={(event) => setName(event.target.value)}
+            aria-invalid={!!localError}
+            onChange={(event) => { setName(event.target.value); setLocalError(null); }}
             maxLength={80}
             placeholder="例如：城市夜景短片"
             className="input text-sm"
@@ -112,7 +114,7 @@ export function ProjectFormDialog({
         </Field>
 
         <div className="mt-5">
-          <FieldLabel>画幅</FieldLabel>
+          <FieldLabel>项目画幅</FieldLabel>
           <div className="mt-2 grid grid-cols-5 gap-2">
             {ASPECT_RATIOS.map((ratio) => {
               const active = ratio === aspectRatio;
@@ -124,7 +126,7 @@ export function ProjectFormDialog({
                   aria-pressed={active}
                   aria-label={`画幅 ${ratio}`}
                   onClick={() => setAspectRatio(ratio)}
-                  className={`flex cursor-pointer flex-col items-center gap-2 rounded-xl border px-1 py-3 transition-colors ${
+                  className={`flex cursor-pointer flex-col items-center gap-2 rounded-lg border px-1 py-3 transition-colors ${
                     active
                       ? "border-accent/70 bg-accent/10 text-accent"
                       : "border-line bg-base/60 text-fg-subtle hover:border-line-strong hover:text-fg-muted"
@@ -137,7 +139,7 @@ export function ProjectFormDialog({
                       active={active}
                     />
                   </span>
-                  <span className="font-mono text-[11px]">{ratio}</span>
+                  <span className="font-mono text-xs">{ratio}</span>
                 </button>
               );
             })}
@@ -145,7 +147,7 @@ export function ProjectFormDialog({
         </div>
 
         {localError ? (
-          <p className="mt-3 text-xs text-danger">{localError}</p>
+          <p role="alert" className="mt-3 text-xs text-danger">{localError}</p>
         ) : null}
       </form>
     </Dialog>

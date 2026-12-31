@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { Project } from "../../shared/bridge/types";
+import { useRuns } from "../canvas/runWorkflow";
 import { Button } from "../../shared/ui/Button";
 import { Dialog } from "../../shared/ui/Dialog";
 
@@ -14,6 +15,7 @@ export function DeleteProjectDialog({
   onClose,
   onConfirm,
 }: DeleteProjectDialogProps) {
+  const running = useRuns((runs) => Object.values(runs).some((run) => run?.active && run.projectId === project?.id));
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -21,7 +23,7 @@ export function DeleteProjectDialog({
   }, [project]);
 
   const handleConfirm = async () => {
-    if (!project) return;
+    if (!project || running) return;
     setSubmitting(true);
     const ok = await onConfirm(project.id);
     setSubmitting(false);
@@ -32,7 +34,7 @@ export function DeleteProjectDialog({
     <Dialog
       open={project !== null}
       title="删除项目"
-      onClose={onClose}
+      onClose={() => { if (!submitting) onClose(); }}
       footer={
         <>
           <Button variant="ghost" onClick={onClose} disabled={submitting}>
@@ -41,18 +43,19 @@ export function DeleteProjectDialog({
           <Button
             variant="danger"
             onClick={() => void handleConfirm()}
-            disabled={submitting}
+            disabled={submitting || running}
           >
             {submitting ? "删除中…" : "删除项目"}
           </Button>
         </>
       }
     >
-      <p className="text-sm leading-relaxed text-fg-muted">
+      <p className="break-all rounded-lg bg-danger/5 px-3 py-2.5 text-sm leading-relaxed text-fg-muted">
         将删除项目
         <span className="mx-1 font-medium text-fg">「{project?.name}」</span>
         及其本地素材目录，此操作无法撤销。
       </p>
+      {running && <p role="alert" className="mt-3 text-xs text-danger">画布工作流正在运行，请等待完成后再删除项目。</p>}
     </Dialog>
   );
 }

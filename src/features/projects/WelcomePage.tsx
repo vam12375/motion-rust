@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { CommandLauncher } from "../../app/CommandLauncher";
 import { defaultAspectRatio, useAppStore } from "../../app/store";
 import hero from "../../assets/afterglow.webp";
 import type { Project } from "../../shared/bridge/types";
@@ -8,10 +9,11 @@ import { Button } from "../../shared/ui/Button";
 import { SearchInput, ViewSwitch, type LibraryView } from "../../shared/ui/LibraryControls";
 import { LibraryItem, LibraryItems } from "../../shared/ui/LibraryItem";
 import { ThemeSwitch } from "../../shared/ui/ThemeSwitch";
-import { ArrowLeftIcon, DriveIcon, FrameIcon, LogoMark, PlusIcon, SettingsIcon } from "../../shared/ui/icons";
+import { ArrowLeftIcon, DownloadIcon, UploadIcon, DriveIcon, FrameIcon, LogoMark, PlusIcon, SettingsIcon } from "../../shared/ui/icons";
 import { SettingsPage } from "../settings/SettingsPage";
 import { DeleteProjectDialog } from "./DeleteProjectDialog";
 import { ProjectFormDialog } from "./ProjectFormDialog";
+import { ProjectTransfer } from "./ProjectTransfer";
 import { StartOptions, type StartMode } from "./StartOptions";
 
 function ProjectCover({ project }: { project: Project }) {
@@ -39,6 +41,7 @@ export function WelcomePage() {
   const [start, setStart] = useState<StartMode | null>(null);
   const [editing, setEditing] = useState<Project | null>(null);
   const [deleting, setDeleting] = useState<Project | null>(null);
+  const [transfer, setTransfer] = useState<Project | "restore" | null>(null);
   const [view, setView] = useState<LibraryView>("grid");
   const [query, setQuery] = useState("");
   const empty = projects.length === 0;
@@ -55,6 +58,11 @@ export function WelcomePage() {
             <span className="text-sm font-medium text-fg-muted">{settingsOpen ? "设置" : "项目库"}</span>
           </div>
           <div className="flex items-center gap-4">
+            <CommandLauncher library={{
+              onCreate: () => setStart("canvas"),
+              settingsOpen,
+              toggleSettings: () => setSettingsOpen(!settingsOpen),
+            }} />
             {settingsOpen ? (
               <Button variant="ghost" size="sm" onClick={() => setSettingsOpen(false)}><ArrowLeftIcon className="size-4" />返回项目库</Button>
             ) : (
@@ -81,9 +89,15 @@ export function WelcomePage() {
                 {empty ? "创建你的第一个项目" : "视频创作工作台"}
               </h1>
               {empty && <p className="mt-2 text-[15px] leading-6 text-[#e0e3ff]">从构思、分镜到剪辑，在这里完成你的短片。</p>}
-              <button type="button" className={`flex h-10 cursor-pointer items-center gap-2 rounded-[9px] bg-white px-5 text-sm font-semibold text-[#1a1e39] shadow-sm transition hover:-translate-y-0.5 hover:bg-[#edefff] focus-visible:outline-white active:translate-y-0 ${empty ? "mt-7" : "mt-5"}`} onClick={() => setStart("canvas")}>
-                <PlusIcon className="size-4.5" />新建项目
-              </button>
+              <div className={"flex items-center gap-4 " + (empty ? "mt-7" : "mt-5")}>
+                <button type="button" className="flex h-10 cursor-pointer items-center gap-2 rounded-[9px] bg-white px-5 text-sm font-semibold text-[#1a1e39] shadow-sm transition hover:-translate-y-0.5 hover:bg-[#edefff] focus-visible:outline-white active:translate-y-0" onClick={() => setStart("canvas")}>
+                  <PlusIcon className="size-4.5" />新建项目
+                </button>
+                <button type="button" onClick={() => setTransfer("restore")}
+                  className="flex h-10 cursor-pointer items-center gap-2 rounded-[9px] border border-white/40 bg-black/15 px-4 text-sm font-medium text-white backdrop-blur-sm hover:bg-white/15">
+                  <UploadIcon className="size-4" />从备份恢复
+                </button>
+              </div>
             </div>
             {empty ? <StartOptions onStart={setStart} /> : (
               <section className="mt-8">
@@ -100,6 +114,9 @@ export function WelcomePage() {
                       <LibraryItem
                         key={project.id} view={view} name={project.name} kind="项目" badge={project.aspectRatio}
                         meta={`更新于 ${formatDateTime(project.updatedAt)}`} preview={<ProjectCover project={project} />}
+                        extraAction={<button type="button" className="icon-button" title="备份项目" aria-label={"备份项目 " + project.name} onClick={() => setTransfer(project)}>
+                          <DownloadIcon className="size-3.5" />
+                        </button>}
                         onOpen={() => void openProject(project.id)} onEdit={() => setEditing(project)} onDelete={() => setDeleting(project)}
                       />
                     ))}
@@ -122,6 +139,7 @@ export function WelcomePage() {
       />
       <ProjectFormDialog open={!!editing} mode="edit" initial={editing} defaultAspectRatio={defaultRatio}
         onClose={() => setEditing(null)} onSubmit={async (input) => editing ? updateProject(editing.id, input) : false} />
+      {transfer && <ProjectTransfer project={transfer === "restore" ? null : transfer} onClose={() => setTransfer(null)} />}
       <DeleteProjectDialog project={deleting} onClose={() => setDeleting(null)} onConfirm={deleteProject} />
     </div>
   );
