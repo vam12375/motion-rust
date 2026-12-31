@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#0e0c09" />
+    <meta name="theme-color" content="#111319" />
     <script>
       // 在样式加载前按系统时间（或已保存的偏好）确定主题，避免首帧闪烁。
       (function () {
@@ -20,17 +20,21 @@
               : "dark";
         document.documentElement.dataset.theme = theme;
         document.documentElement.style.colorScheme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) {
+          meta.setAttribute("content", theme === "light" ? "#f6f7fa" : "#111319");
+        }
       })();
     </script>
     <style>
       html,
       body {
         margin: 0;
-        background: #0e0c09;
+        background: #111319;
       }
       html[data-theme="light"],
       html[data-theme="light"] body {
-        background: #efece8;
+        background: #f6f7fa;
       }
     </style>
     <title>Motion Rust</title>

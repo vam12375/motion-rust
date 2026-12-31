@@ -13,11 +13,14 @@ pub mod storyboard;
 pub mod timeline;
 pub mod util;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tauri::{Emitter, Manager};
+use chrono::{Local, Timelike};
+use tauri::window::Color;
+use tauri::{Emitter, Manager, Theme};
 
 use crate::queue::service::{EventEmitter, QueueService};
 use crate::storage::db::Db;
@@ -28,6 +31,38 @@ pub struct AppState {
     pub projects_root: PathBuf,
     pub queue: Arc<QueueService>,
     pub emit: EventEmitter,
+}
+
+const DAY_START_HOUR: u32 = 6;
+const DAY_END_HOUR: u32 = 18;
+
+/// 解析应用主题：手动偏好优先，否则按本地时间（06:00–18:00 日间）自动选择。
+/// 与前端 src/app/theme.ts 的规则保持一致。
+fn resolve_theme(preference: Option<&str>, hour: u32) -> Theme {
+    match preference {
+        Some("light") => Theme::Light,
+        Some("dark") => Theme::Dark,
+        _ if (DAY_START_HOUR..DAY_END_HOUR).contains(&hour) => Theme::Light,
+        _ => Theme::Dark,
+    }
+}
+
+/// 与前端 --color-base / index.html 首帧背景保持一致，避免窗口圆角与边缘露出异色。
+fn theme_background(theme: Theme) -> Color {
+    if theme == Theme::Light {
+        Color(246, 247, 250, 255)
+    } else {
+        Color(17, 19, 25, 255)
+    }
+}
+
+/// 启动时在首帧渲染前同步原生标题栏与窗口底色，避免浅色界面配深色标题栏的黑边。
+fn sync_startup_window_chrome(app: &tauri::App, settings: &HashMap<String, String>) {
+    let theme = resolve_theme(settings.get("theme").map(String::as_str), Local::now().hour());
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_theme(Some(theme));
+        let _ = window.set_background_color(Some(theme_background(theme)));
+    }
 }
 
 /// 注册所有 Tauri 命令，供正式运行与 IPC 测试共用。
@@ -107,6 +142,9 @@ pub fn run() {
             let projects_root = data_dir.join("projects");
             fs::create_dir_all(&projects_root)?;
 
+            let settings = db.with_conn(|conn| crate::commands::settings::get_all(conn))?;
+            sync_startup_window_chrome(app, &settings);
+
             // 启动恢复：上次退出时仍处于提交中的任务无法确认远端状态，标记为 unknown 避免重复提交。
             db.with_conn(|conn| crate::queue::repository::recover_interrupted(conn))?;
             db.with_conn(|conn| crate::timeline::repository::recover_interrupted_exports(conn))?;
@@ -130,4 +168,19 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_resolution_prefers_manual_preference_then_local_time() {
+        assert_eq!(resolve_theme(Some("light"), 23), Theme::Light);
+        assert_eq!(resolve_theme(Some("dark"), 9), Theme::Dark);
+        assert_eq!(resolve_theme(None, 6), Theme::Light);
+        assert_eq!(resolve_theme(Some("auto"), 17), Theme::Light);
+        assert_eq!(resolve_theme(Some("auto"), 18), Theme::Dark);
+        assert_eq!(resolve_theme(None, 5), Theme::Dark);
+    }
 }
