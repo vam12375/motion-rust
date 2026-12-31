@@ -1,5 +1,5 @@
 import type { Asset } from "./assets";
-import { invoke } from "./runtime";
+import { invoke, listen } from "./runtime";
 
 export interface GatewayPublicConfig {
   baseUrl: string;
@@ -38,6 +38,21 @@ export interface GatewayTextResult {
   latencyMs: number;
 }
 
+export interface ImageProgressEvent {
+  /** submitting | polling | downloading | saving */
+  stage: string;
+  message: string;
+  taskId?: string | null;
+  status?: string | null;
+  /** 0..1，服务商返回的生成进度 */
+  progress?: number | null;
+  downloadedBytes?: number | null;
+  totalBytes?: number | null;
+  /** 0..100，下载百分比 */
+  percent?: number | null;
+  elapsedMs?: number;
+}
+
 export interface ImageGenInput {
   model?: string | null;
   prompt: string;
@@ -59,4 +74,6 @@ export const gatewayApi = {
     }),
   generateImage: (projectId: string, input: ImageGenInput) =>
     invoke<Asset[]>("gateway_generate_image", { projectId, input }),
+  onImageProgress: (handler: (event: ImageProgressEvent) => void) =>
+    listen<ImageProgressEvent>("gateway-image-progress", handler),
 };

@@ -6,10 +6,12 @@ import {
   type GatewayModelOption,
   type GatewayPublicConfig,
   type GatewayTextResult,
+  type ImageProgressEvent,
 } from "../../shared/bridge/gateway";
 import type { Asset } from "../../shared/bridge/assets";
 import { errorMessage } from "../../shared/format";
 import { Button } from "../../shared/ui/Button";
+import { Combobox } from "../../shared/ui/Combobox";
 import { Field, FieldLabel } from "../../shared/ui/Field";
 import { Select } from "../../shared/ui/Select";
 import {
@@ -31,35 +33,105 @@ function ModelInput({
   label,
   value,
   onChange,
-  listId,
   options,
   placeholder,
 }: {
   label: string;
   value: string;
   onChange: (value: string) => void;
-  listId: string;
   options: GatewayModelOption[];
   placeholder: string;
 }) {
+  const comboboxOptions = useMemo(
+    () =>
+      options.map((option) => ({
+        value: option.id,
+        label: option.id,
+        description: KIND_LABELS[option.kind] ?? option.kind,
+      })),
+    [options],
+  );
+
   return (
     <Field label={label}>
-      <input
-        className="input font-mono text-xs"
+      <Combobox
+        aria-label={label}
         value={value}
-        list={listId}
+        onChange={onChange}
+        options={comboboxOptions}
         placeholder={placeholder}
-        onChange={(event) => onChange(event.target.value)}
+        emptyText="暂无候选模型，请先点击「从服务端获取模型列表」"
       />
-      <datalist id={listId}>
-        {options.map((option) => (
-          <option key={option.id} value={option.id}>
-            {KIND_LABELS[option.kind] ?? option.kind}
-          </option>
-        ))}
-      </datalist>
     </Field>
   );
+}
+
+function InlineError({ message }: { message: string }) {
+  return (
+    <div
+      role="alert"
+      className="mt-2 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[11px] leading-relaxed text-danger"
+    >
+      {message}
+    </div>
+  );
+}
+
+function ProgressBar({ percent }: { percent: number | null }) {
+  return (
+    <div
+      className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-base"
+      aria-hidden="true"
+    >
+      {percent != null ? (
+        <span
+          className="block h-full rounded-full bg-accent transition-[width] duration-300 ease-out"
+          style={{ width: `${Math.max(2, Math.min(100, percent))}%` }}
+        />
+      ) : (
+        <span className="block h-full w-1/3 animate-pulse rounded-full bg-accent/60" />
+      )}
+    </div>
+  );
+}
+
+function imageStageLabel(progress: ImageProgressEvent | null): string {
+  switch (progress?.stage) {
+    case "submitting":
+      return "提交中…";
+    case "downloading":
+      return "下载结果…";
+    case "saving":
+      return "保存中…";
+    default:
+      return "生成中…";
+  }
+}
+
+function imageProgressPercent(progress: ImageProgressEvent | null): number | null {
+  if (!progress) return null;
+  if (progress.stage === "polling" && typeof progress.progress === "number") {
+    return Math.max(0, Math.min(1, progress.progress)) * 100;
+  }
+  if (progress.stage === "downloading") {
+    if (typeof progress.percent === "number") return progress.percent;
+    if (
+      typeof progress.downloadedBytes === "number" &&
+      typeof progress.totalBytes === "number" &&
+      progress.totalBytes > 0
+    ) {
+      return (progress.downloadedBytes / progress.totalBytes) * 100;
+    }
+  }
+  return null;
+}
+
+function formatElapsed(ms: number): string {
+  if (ms < 1000) return `${ms}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  const minutes = Math.floor(ms / 60_000);
+  const seconds = Math.floor((ms % 60_000) / 1000);
+  return `${minutes}m ${seconds}s`;
 }
 
 export function GatewaySettings() {
@@ -85,10 +157,18 @@ export function GatewaySettings() {
   const [textPrompt, setTextPrompt] = useState("用一句话介绍你自己");
   const [openaiResult, setOpenaiResult] = useState<GatewayTextResult | null>(null);
   const [anthropicResult, setAnthropicResult] = useState<GatewayTextResult | null>(null);
+  const [openaiError, setOpenaiError] = useState<string | null>(null);
+  const [anthropicError, setAnthropicError] = useState<string | null>(null);
   const [imagePrompt, setImagePrompt] = useState("一张干净的科技产品海报，极简构图");
   const [imageAssets, setImageAssets] = useState<Asset[]>([]);
+  const [imageError, setImageError] = useState<string | null>(null);
+  const [imageProgress, setImageProgress] = useState<ImageProgressEvent | null>(null);
+  const [imageStartedAt, setImageStartedAt] = useState<number | null>(null);
+  const [imageElapsedMs, setImageElapsedMs] = useState(0);
+  const [imageElapsedOnSuccessMs, setImageElapsedOnSuccessMs] = useState<number | null>(null);
   const [videoPrompt, setVideoPrompt] = useState("夜晚霓虹街道，镜头缓慢推进，电影感光影");
   const [videoSubmitted, setVideoSubmitted] = useState<string | null>(null);
+  const [videoError, setVideoError] = useState<string | null>(null);
 
   const applyConfig = useCallback((next: GatewayPublicConfig) => {
     setConfig(next);
@@ -119,7 +199,35 @@ export function GatewaySettings() {
     };
   }, [applyConfig]);
 
-  const save = useCallback(async (): Promise<boolean> => {
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    gatewayApi
+      .onImageProgress((event) => {
+        if (!disposed) setImageProgress(event);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (imageStartedAt === null) return;
+    setImageElapsedMs(0);
+    const timer = window.setInterval(() => {
+      setImageElapsedMs(Date.now() - imageStartedAt);
+    }, 200);
+    return () => window.clearInterval(timer);
+  }, [imageStartedAt]);
+
+  /** 保存配置；成功返回 null，失败返回错误消息（同时写入全局错误横幅）。 */
+  const save = useCallback(async (): Promise<string | null> => {
     setBusy("save");
     setError(null);
     try {
@@ -136,10 +244,11 @@ export function GatewaySettings() {
       applyConfig(next);
       setApiKey("");
       setNotice("模型连接配置已保存（API Key 已写入系统钥匙串）");
-      return true;
+      return null;
     } catch (err) {
-      setError(errorMessage(err));
-      return false;
+      const message = errorMessage(err);
+      setError(message);
+      return message;
     } finally {
       setBusy(null);
     }
@@ -179,7 +288,7 @@ export function GatewaySettings() {
   };
 
   const fetchModels = async () => {
-    if (!(await save())) return;
+    if ((await save()) !== null) return;
     setBusy("models");
     setError(null);
     try {
@@ -194,7 +303,16 @@ export function GatewaySettings() {
   };
 
   const testText = async (protocol: "openai" | "anthropic") => {
-    if (!(await save())) return;
+    const setProtocolError =
+      protocol === "openai" ? setOpenaiError : setAnthropicError;
+    setProtocolError(null);
+    if (protocol === "openai") setOpenaiResult(null);
+    else setAnthropicResult(null);
+    const saveError = await save();
+    if (saveError) {
+      setProtocolError(saveError);
+      return;
+    }
     setBusy(protocol);
     setError(null);
     try {
@@ -203,50 +321,65 @@ export function GatewaySettings() {
       if (protocol === "openai") setOpenaiResult(result);
       else setAnthropicResult(result);
     } catch (err) {
-      if (protocol === "openai") setOpenaiResult(null);
-      else setAnthropicResult(null);
-      setError(errorMessage(err));
+      setProtocolError(errorMessage(err));
     } finally {
       setBusy(null);
     }
   };
 
   const generateImage = async () => {
+    setImageError(null);
+    setImageAssets([]);
+    setImageElapsedOnSuccessMs(null);
     if (!currentProject) {
-      setError("请先打开一个项目");
+      setImageError("请先打开一个项目");
       return;
     }
-    if (!(await save())) return;
+    const saveError = await save();
+    if (saveError) {
+      setImageError(saveError);
+      return;
+    }
     setBusy("image");
     setError(null);
-    setImageAssets([]);
+    setImageProgress({ stage: "submitting", message: "正在提交生图任务…" });
+    const startedAt = Date.now();
+    setImageStartedAt(startedAt);
     try {
       const assets = await gatewayApi.generateImage(currentProject.id, {
         prompt: imagePrompt,
         model: imageModel || null,
       });
       setImageAssets(assets);
+      setImageElapsedOnSuccessMs(Date.now() - startedAt);
       setNotice(`生图成功，已生成 ${assets.length} 张图片并加入素材库`);
     } catch (err) {
-      setError(errorMessage(err));
+      setImageError(errorMessage(err));
     } finally {
       setBusy(null);
+      setImageStartedAt(null);
+      setImageProgress(null);
     }
   };
 
   const submitVideoTest = async () => {
+    setVideoError(null);
+    setVideoSubmitted(null);
     if (!currentProject) {
-      setError("请先打开一个项目");
+      setVideoError("请先打开一个项目");
       return;
     }
     if (!videoModel.trim()) {
-      setError("请先填写生视频模型");
+      setVideoError("请先填写生视频模型");
       return;
     }
-    if (!(await save())) return;
+    const saveError = await save();
+    if (saveError) {
+      setVideoError(saveError);
+      return;
+    }
     setBusy("video");
     setError(null);
-    setVideoSubmitted(null);
     try {
       const detail = await batchApi.create(currentProject.id, {
         name: "连接测试 · 视频生成",
@@ -262,7 +395,7 @@ export function GatewaySettings() {
         `已提交 1 个视频任务（批次「${detail.name}」），任务将进入队列并自动下载结果。`,
       );
     } catch (err) {
-      setError(errorMessage(err));
+      setVideoError(errorMessage(err));
     } finally {
       setBusy(null);
     }
@@ -371,7 +504,6 @@ export function GatewaySettings() {
                 label="文本模型（OpenAI 接口）"
                 value={textModelOpenai}
                 onChange={setTextModelOpenai}
-                listId="gateway-models-openai"
                 options={modelOptions.openai}
                 placeholder="例如：gpt-5.4-mini"
               />
@@ -379,7 +511,6 @@ export function GatewaySettings() {
                 label="文本模型（Anthropic 接口）"
                 value={textModelAnthropic}
                 onChange={setTextModelAnthropic}
-                listId="gateway-models-anthropic"
                 options={modelOptions.anthropic}
                 placeholder="例如：claude-sonnet-4-5"
               />
@@ -387,7 +518,6 @@ export function GatewaySettings() {
                 label="生图模型"
                 value={imageModel}
                 onChange={setImageModel}
-                listId="gateway-models-image"
                 options={modelOptions.image}
                 placeholder="例如：gpt-image-2"
               />
@@ -395,7 +525,6 @@ export function GatewaySettings() {
                 label="生视频模型"
                 value={videoModel}
                 onChange={setVideoModel}
-                listId="gateway-models-video"
                 options={modelOptions.video}
                 placeholder="例如：doubao-seedance-2.0"
               />
@@ -483,6 +612,8 @@ export function GatewaySettings() {
                 {busy === "anthropic" ? "调用中…" : "测试 Anthropic 文本"}
               </Button>
             </div>
+            {openaiError ? <InlineError message={openaiError} /> : null}
+            {anthropicError ? <InlineError message={anthropicError} /> : null}
             {openaiResult ? (
               <div className="mt-3 rounded-lg border border-success/30 bg-success/5 px-3 py-2.5 text-xs leading-relaxed text-fg-muted">
                 <div className="meta-text num text-success">
@@ -515,31 +646,80 @@ export function GatewaySettings() {
                   onClick={() => void generateImage()}
                   disabled={busy !== null || !imageModel.trim() || !currentProject}
                 >
-                  {busy === "image" ? "生成中…" : "测试生图（会计费）"}
+                  {busy === "image"
+                    ? imageStageLabel(imageProgress)
+                    : "测试生图（会计费）"}
                 </Button>
-                {imageAssets.length > 0 ? (
-                  <div className="mt-3 flex flex-wrap gap-2">
-                    {imageAssets.map((asset) => (
-                      <div
-                        key={asset.id}
-                        className="w-24 overflow-hidden rounded-lg border border-line bg-panel"
-                      >
-                        {asset.thumbnailDataUrl ? (
-                          <img
-                            src={asset.thumbnailDataUrl}
-                            alt={asset.name}
-                            className="h-16 w-full object-cover"
-                          />
-                        ) : (
-                          <div className="flex h-16 items-center justify-center bg-base text-[11px] text-fg-subtle">
-                            图片
-                          </div>
-                        )}
-                        <div className="meta-text truncate px-1.5 py-1 text-fg-subtle">
-                          {asset.name}
-                        </div>
+                {busy === "image" ? (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="mt-2 rounded-lg border border-line bg-panel/60 px-3 py-2.5"
+                  >
+                    <div className="flex items-center gap-2 text-[11px] text-fg-muted">
+                      <span className="relative flex h-2 w-2 shrink-0">
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent/60" />
+                        <span className="relative inline-flex h-2 w-2 rounded-full bg-accent" />
+                      </span>
+                      <span className="min-w-0 flex-1 leading-relaxed">
+                        {imageProgress?.message ?? "正在提交生图任务…"}
+                      </span>
+                      <span className="meta-text num shrink-0 text-fg-subtle">
+                        {formatElapsed(imageElapsedMs)}
+                      </span>
+                    </div>
+                    <ProgressBar percent={imageProgressPercent(imageProgress)} />
+                    {imageProgress?.taskId ? (
+                      <div className="meta-text mt-1.5 truncate text-fg-subtle">
+                        task_id · {imageProgress.taskId}
                       </div>
-                    ))}
+                    ) : null}
+                  </div>
+                ) : null}
+                {imageError ? <InlineError message={imageError} /> : null}
+                {imageAssets.length > 0 ? (
+                  <div className="mt-3 space-y-2">
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-success">
+                      <span className="inline-flex items-center gap-1">
+                        <CheckIcon className="h-3.5 w-3.5" />
+                        已保存到素材库 · {imageAssets.length} 张
+                      </span>
+                      {imageElapsedOnSuccessMs != null ? (
+                        <span className="meta-text num text-fg-subtle">
+                          用时 {formatElapsed(imageElapsedOnSuccessMs)}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {imageAssets.map((asset) => (
+                        <div
+                          key={asset.id}
+                          className="w-32 overflow-hidden rounded-lg border border-line bg-panel"
+                        >
+                          {asset.thumbnailDataUrl ? (
+                            <img
+                              src={asset.thumbnailDataUrl}
+                              alt={asset.name}
+                              className="h-20 w-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex h-20 items-center justify-center bg-base text-[11px] text-fg-subtle">
+                              图片
+                            </div>
+                          )}
+                          <div className="meta-text truncate px-1.5 py-1 text-fg-subtle">
+                            {asset.name}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      className="cursor-pointer text-[11px] text-accent underline underline-offset-2"
+                      onClick={() => setSection("assets")}
+                    >
+                      查看素材库 →
+                    </button>
                   </div>
                 ) : null}
               </div>
@@ -559,6 +739,7 @@ export function GatewaySettings() {
                 >
                   {busy === "video" ? "提交中…" : "提交测试视频任务（会计费）"}
                 </Button>
+                {videoError ? <InlineError message={videoError} /> : null}
                 {videoSubmitted ? (
                   <div className="mt-2 rounded-lg border border-success/30 bg-success/5 px-3 py-2 text-[11px] leading-relaxed text-fg-muted">
                     <div>{videoSubmitted}</div>
