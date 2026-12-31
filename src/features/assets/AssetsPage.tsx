@@ -252,7 +252,7 @@ export function AssetsPage() {
     };
   }, [projectId, reload]);
 
-  const importFiles = useCallback(async (dropped?: string[]) => {
+  const importFiles = useCallback(async (dropped?: (string | File)[]) => {
     try {
       setImporting(true);
       setError(null);
@@ -346,7 +346,7 @@ export function AssetsPage() {
       onDrop={(event) => {
         event.preventDefault();
         if (canDrop && browserMockEnabled() && event.dataTransfer.files.length > 0) {
-          void importFiles(Array.from(event.dataTransfer.files, (file) => file.name));
+          void importFiles(Array.from(event.dataTransfer.files));
         }
       }}
     >

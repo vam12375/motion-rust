@@ -105,3 +105,20 @@ pub async fn asset_delete(state: State<'_, AppState>, id: String) -> AppResult<(
     (state.emit)("assets-changed", json!({ "projectId": project_id }));
     Ok(())
 }
+
+#[tauri::command]
+pub async fn assets_organize(
+    state: State<'_, AppState>,
+    project_id: String,
+    ids: Vec<String>,
+    group_name: Option<String>,
+    favorite: Option<bool>,
+) -> AppResult<()> {
+    let pid = project_id.clone();
+    state
+        .db
+        .call(move |conn| service::organize(conn, &pid, &ids, group_name.as_deref(), favorite))
+        .await?;
+    (state.emit)("assets-changed", json!({ "projectId": project_id }));
+    Ok(())
+}

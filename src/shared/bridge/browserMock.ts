@@ -9,6 +9,7 @@
 
 import type { Project } from "./types";
 import type { Asset, MediaInfo } from "./assets";
+import { previewPath, readBrowserMedia, releasePreview } from "./browserMedia";
 import type {
   BatchCounts,
   BatchCreateInput,
@@ -1610,12 +1611,13 @@ function findAsset(id: string): { projectId: string; asset: Asset; list: Asset[]
   fail(`记录不存在：素材 ${id}`);
 }
 
-function importAssets(projectId: string, sourcePaths: string[]): Asset[] {
+async function importAssets(projectId: string, sourcePaths: (string | File)[]): Promise<Asset[]> {
   requireProject(projectId);
   if (!sourcePaths || sourcePaths.length === 0) fail("请选择至少一个素材文件");
   const now = nowIso();
   const created: Asset[] = [];
-  for (const sourcePath of sourcePaths) {
+  for (const source of sourcePaths) {
+    const sourcePath = typeof source === "string" ? source : source.name;
     const fileName = sourcePath.split("/").pop() ?? sourcePath;
     const kind = kindFromName(fileName);
     const name = displayNameFromPath(sourcePath);
@@ -1648,13 +1650,25 @@ function importAssets(projectId: string, sourcePaths: string[]): Asset[] {
           ? svgThumbnail(name, hashHue(id), kind.toUpperCase())
           : null,
     };
-    pushAsset(projectId, asset);
     created.push(asset);
   }
+  try {
+    for (let start = 0; start < created.length; start += 6) {
+      await Promise.all(created.slice(start, start + 6).map((asset, i) => {
+        const source = sourcePaths[start + i];
+        if (typeof source !== "string") return readBrowserMedia(asset, source);
+      }));
+    }
+    requireProject(projectId);
+  } catch (error) {
+    created.forEach(releasePreview);
+    throw error;
+  }
+  for (const asset of created) pushAsset(projectId, asset);
   emitAssetsChanged(projectId);
   emit("jobs-changed", { projectId });
   persist();
-  return plain(created);
+  return plain(created.map((asset) => ({ ...asset, absolutePath: previewPath(asset) })));
 }
 
 /* ------------------------------ 时间线 ------------------------------ */
@@ -1685,7 +1699,7 @@ function enrichTimeline(projectId: string): TimelineLoad {
         assetName: asset?.name ?? null,
         assetKind: asset?.kind ?? null,
         assetRelativePath: asset?.relativePath ?? null,
-        assetAbsolutePath: asset?.absolutePath ?? null,
+        assetAbsolutePath: asset ? previewPath(asset) : null,
         assetDuration: asset?.mediaInfo.duration ?? null,
       };
     });
@@ -2009,6 +2023,7 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
       delete state.storyboards[id];
       delete state.batches[id];
       delete state.jobs[id];
+      state.assets[id]?.forEach(releasePreview);
       delete state.assets[id];
       delete state.timelines[id];
       delete state.exports[id];
@@ -2473,7 +2488,7 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
         (state.assets[projectId] ?? [])
           .slice()
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-          .map((asset) => ({ ...asset, thumbnailDataUrl: null })),
+          .map((asset) => ({ ...asset, absolutePath: previewPath(asset), thumbnailDataUrl: null })),
       );
     }
     case "asset_thumbnail": {
@@ -2481,7 +2496,25 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
       return asset.thumbnailDataUrl ?? null;
     }
     case "assets_import":
-      return importAssets(String(args.projectId), (args.sourcePaths as string[]) ?? []);
+      return importAssets(String(args.projectId), (args.sourcePaths as (string | File)[]) ?? []);
+    case "assets_organize": {
+      const projectId = String(args.projectId);
+      const groupName = typeof args.groupName === "string" ? args.groupName.trim() : undefined;
+      const favorite = typeof args.favorite === "boolean" ? args.favorite : undefined;
+      if (groupName && ([...groupName].length > 40 || /[\x00-\x1f\x7f]/.test(groupName))) {
+        fail("分组名最多 40 个字符，不能包含控制字符");
+      }
+      const rows = (args.ids as string[]).map((id) => findAsset(id).asset);
+      if (!rows.length || rows.some((row) => row.projectId !== projectId)) fail("请选择当前项目的素材");
+      for (const row of rows) {
+        if (groupName !== undefined) row.groupName = groupName;
+        if (favorite !== undefined) row.favorite = favorite;
+        row.updatedAt = nowIso();
+      }
+      emitAssetsChanged(projectId);
+      persist();
+      return null;
+    }
     case "asset_update": {
       const { asset } = findAsset(String(args.id));
       const input = args.input as { name: string; tags: string[] };
@@ -2496,7 +2529,7 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
       asset.updatedAt = nowIso();
       emitAssetsChanged(asset.projectId);
       persist();
-      return plain(asset);
+      return plain({ ...asset, absolutePath: previewPath(asset) });
     }
     case "asset_delete": {
       const { projectId, asset, list } = findAsset(String(args.id));
@@ -2512,13 +2545,15 @@ function command(cmd: string, args: Record<string, unknown>): unknown {
         .filter((record): record is CanvasRecord => Boolean(record))
         .reduce(
           (total, record) =>
-            total + record.nodes.filter((node) => node.data.assetId === asset.id).length,
+            total + record.nodes.filter((node) => node.data.assetId === asset.id ||
+              (Array.isArray(node.data.history) && node.data.history.some((entry) => entry?.assetId === asset.id))).length,
           0,
         );
       if (nodeRefs > 0) {
         fail("该素材正被画布节点引用，请先在画布中解除引用后再删除");
       }
       const index = list.findIndex((item) => item.id === asset.id);
+      releasePreview(asset);
       if (index >= 0) list.splice(index, 1);
       if (timeline) {
         for (const clip of timeline.clips) {
@@ -2564,6 +2599,7 @@ if (typeof window !== "undefined") {
 
 // 重置接口仅用于 e2e 测试。
 export function resetBrowserMock(): void {
+  for (const list of Object.values(state.assets)) list.forEach(releasePreview);
   state = emptyState();
   mockGatewayKey = "";
   try {

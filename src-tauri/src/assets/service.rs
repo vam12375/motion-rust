@@ -76,6 +76,8 @@ fn enrich_with_thumbnail(row: AssetRow, root: &Path, include_thumbnail: bool) ->
         thumbnail_path: row.thumbnail_path,
         media_info: row.media_info,
         tags: row.tags,
+        group_name: row.group_name,
+        favorite: row.favorite,
         source: row.source,
         job_id: row.job_id,
         created_at: row.created_at,
@@ -200,6 +202,8 @@ pub fn prepare_import(
             thumbnail_path,
             media_info,
             tags: Vec::new(),
+            group_name: String::new(),
+            favorite: false,
             source: "import".into(),
             job_id: None,
             created_at: now.clone(),
@@ -265,6 +269,8 @@ fn prepare_existing(
         thumbnail_path,
         media_info,
         tags: Vec::new(),
+        group_name: String::new(),
+        favorite: false,
         source: source.to_string(),
         job_id: job_id.map(|s| s.to_string()),
         created_at: now.clone(),
@@ -341,6 +347,39 @@ pub fn update(conn: &Connection, id: &str, input: UpdateAssetInput) -> AppResult
         .collect();
     repository::update(conn, id, &name, &tags)?;
     get(conn, id)
+}
+
+/// 同一批素材要么全部更新，要么保持原状。空字符串清除分组，None 表示不变。
+pub fn organize(
+    conn: &mut Connection,
+    project_id: &str,
+    ids: &[String],
+    group_name: Option<&str>,
+    favorite: Option<bool>,
+) -> AppResult<()> {
+    if ids.is_empty() || (group_name.is_none() && favorite.is_none()) {
+        return Err(AppError::Validation("请先选择素材及操作".into()));
+    }
+    let group = group_name.map(str::trim);
+    if group.is_some_and(|name| name.chars().count() > 40 || name.chars().any(char::is_control)) {
+        return Err(AppError::Validation(
+            "分组名最多 40 个字符，不能包含控制字符".into(),
+        ));
+    }
+    let tx = conn.transaction()?;
+    let now = crate::util::now_iso();
+    for id in ids {
+        let changed = tx.execute(
+            "UPDATE assets SET group_name = COALESCE(?1, group_name), favorite = COALESCE(?2, favorite), updated_at = ?3
+             WHERE id = ?4 AND project_id = ?5",
+            params![group, favorite, now, id, project_id],
+        )?;
+        if changed != 1 {
+            return Err(AppError::NotFound("所选素材已移除或不属于当前项目".into()));
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 pub fn delete(conn: &Connection, id: &str) -> AppResult<()> {

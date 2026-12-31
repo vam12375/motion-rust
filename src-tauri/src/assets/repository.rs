@@ -5,7 +5,8 @@ use crate::media::ffmpeg::MediaInfo;
 use crate::util::{now_iso, sanitize_filename};
 
 /// 数据行（不含绝对路径与缩略图 data URL，由 service 层补齐）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AssetRow {
     pub id: String,
     pub project_id: String,
@@ -16,13 +17,15 @@ pub struct AssetRow {
     pub thumbnail_path: Option<String>,
     pub media_info: MediaInfo,
     pub tags: Vec<String>,
+    pub group_name: String,
+    pub favorite: bool,
     pub source: String,
     pub job_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
 
-const COLUMNS: &str = "id, project_id, name, kind, relative_path, content_hash, thumbnail_path, media_info, tags, source, job_id, created_at, updated_at";
+const COLUMNS: &str = "id, project_id, name, kind, relative_path, content_hash, thumbnail_path, media_info, tags, source, job_id, created_at, updated_at, group_name, favorite";
 
 fn row_to_asset(row: &rusqlite::Row<'_>) -> rusqlite::Result<AssetRow> {
     let media_raw: String = row.get(7)?;
@@ -41,6 +44,8 @@ fn row_to_asset(row: &rusqlite::Row<'_>) -> rusqlite::Result<AssetRow> {
         job_id: row.get(10)?,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
+        group_name: row.get(13)?,
+        favorite: row.get(14)?,
     })
 }
 
@@ -68,8 +73,8 @@ pub fn get(conn: &Connection, id: &str) -> AppResult<AssetRow> {
 
 pub fn insert(conn: &Connection, asset: &AssetRow) -> AppResult<()> {
     conn.execute(
-        "INSERT INTO assets (id, project_id, name, kind, relative_path, content_hash, thumbnail_path, media_info, tags, source, job_id, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        "INSERT INTO assets (id, project_id, name, kind, relative_path, content_hash, thumbnail_path, media_info, tags, source, job_id, created_at, updated_at, group_name, favorite)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             asset.id,
             asset.project_id,
@@ -84,6 +89,8 @@ pub fn insert(conn: &Connection, asset: &AssetRow) -> AppResult<()> {
             asset.job_id,
             asset.created_at,
             asset.updated_at,
+            asset.group_name,
+            asset.favorite,
         ],
     )?;
     Ok(())

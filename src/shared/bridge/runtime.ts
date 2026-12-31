@@ -57,7 +57,7 @@ export function convertFileSrc(path: string): string {
 export async function pickFiles(filters: {
   name: string;
   extensions: string[];
-}[]): Promise<string[]> {
+}[]): Promise<(string | File)[]> {
   if (!browserMockEnabled()) {
     const selected = await tauriOpen({
       multiple: true,
@@ -75,9 +75,9 @@ export async function pickFiles(filters: {
     input.style.display = "none";
     input.dataset.testid = "browser-mock-file-input";
     input.addEventListener("change", () => {
-      const names = Array.from(input.files ?? []).map((file) => file.name);
+      const files = Array.from(input.files ?? []);
       input.remove();
-      resolve(names);
+      resolve(files);
     });
     input.addEventListener("cancel", () => {
       input.remove();

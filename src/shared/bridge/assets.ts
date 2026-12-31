@@ -20,6 +20,8 @@ export interface Asset {
   thumbnailPath: string | null;
   mediaInfo: MediaInfo;
   tags: string[];
+  groupName?: string;
+  favorite?: boolean;
   source: string;
   jobId: string | null;
   createdAt: string;
@@ -35,10 +37,12 @@ export interface UpdateAssetInput {
 
 export const assetsApi = {
   list: (projectId: string) => invoke<Asset[]>("assets_list", { projectId }),
-  import: (projectId: string, sourcePaths: string[]) =>
+  import: (projectId: string, sourcePaths: (string | File)[]) =>
     invoke<Asset[]>("assets_import", { projectId, sourcePaths }),
   update: (id: string, input: UpdateAssetInput) =>
     invoke<Asset>("asset_update", { id, input }),
+  organize: (projectId: string, ids: string[], changes: { groupName?: string; favorite?: boolean }) =>
+    invoke<void>("assets_organize", { projectId, ids, ...changes }),
   remove: (id: string) => invoke<void>("asset_delete", { id }),
   thumbnail: (id: string) => invoke<string | null>("asset_thumbnail", { id }),
   /** 桌面端由 FFmpeg 流式解码，每秒 100 个峰值。 */
@@ -78,8 +82,8 @@ export function loadAssetThumbnail(id: string): Promise<string | null> {
   return request;
 }
 
-/** 打开系统文件选择框，返回选中的文件路径（浏览器 Mock 模式返回文件名）。 */
-export async function pickMediaFiles(): Promise<string[]> {
+/** 桌面端返回系统路径，浏览器模式保留 File 供本地解码。 */
+export async function pickMediaFiles(): Promise<(string | File)[]> {
   return pickFiles([
     {
       name: "媒体文件",

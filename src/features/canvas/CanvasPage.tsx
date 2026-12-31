@@ -746,7 +746,7 @@ function CanvasEditor({
   );
 
   const importAssetsAt = useCallback(
-    async (paths: string[], at: { x: number; y: number }) => {
+    async (paths: (File | string)[], at: { x: number; y: number }) => {
       if (!projectId || paths.length === 0) return;
       try {
         const imported = await assetsApi.import(projectId, paths);
@@ -873,10 +873,7 @@ function CanvasEditor({
       if (files.length === 0) return;
       event.preventDefault();
       const flow = screenToFlowPosition({ x: event.clientX, y: event.clientY });
-      void importAssetsAt(
-        files.map((file) => file.name),
-        flow,
-      );
+      void importAssetsAt(files, flow);
     },
     [screenToFlowPosition, importAssetsAt],
   );

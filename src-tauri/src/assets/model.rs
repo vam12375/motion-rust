@@ -14,6 +14,8 @@ pub struct Asset {
     pub thumbnail_path: Option<String>,
     pub media_info: MediaInfo,
     pub tags: Vec<String>,
+    pub group_name: String,
+    pub favorite: bool,
     pub source: String,
     pub job_id: Option<String>,
     pub created_at: String,
