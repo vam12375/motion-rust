@@ -53,6 +53,9 @@
 - 分别选择 **OpenAI 文本模型**、**Anthropic 文本模型**、**生图模型**、**生视频模型**，可从服务端 `GET /v1/models` 自动获取候选列表；
 - 设置页提供四类能力的调用测试：OpenAI 文本（`POST {base}/v1/chat/completions`）、Anthropic 文本（`POST {base}/v1/messages`，`x-api-key` + `anthropic-version`）、异步生图（`POST {base}/v1/images/generations/tasks` → 轮询 → 下载 → 入选材库）、生视频（通过批次/队列调用 `POST {base}/api/v3/contents/generations/tasks`，模型名以 `happywan` 开头时自动使用 HappyWan 的百炼兼容接口）；
 - 视频任务按服务商建议的间隔（4 秒）轮询，可重试错误（网络/限流）指数退避，状态更新带条件守卫避免取消竞态。
+- 模型输入框使用自定义可搜索下拉（`Combobox`，替换原生 `datalist`），候选模型按类型标注，同时保留直接输入任意模型名的能力；
+- 调用测试即时反馈：文本测试在按钮下方内联展示结果或错误；生图测试通过 `gateway-image-progress` 事件实时显示「提交 → 模型生成 → 下载（已下载字节 / 百分比）→ 保存到素材库」阶段与耗时，完成后直接预览结果；
+- 生成结果下载改为流式读取：慢速大文件不受整体超时限制，仅在连续 60 秒无数据时判定超时，避免中转站已生成成功但客户端无反馈或重复下载。
 
 其他 OpenAI / Anthropic 兼容中转站只需填写对应 Base URL 与模型名即可使用。
 
@@ -135,3 +138,4 @@ src-tauri/
 - 提供夜间（暗房）与日间（白天工作台）两套 OKLCH 色板，写入 `src/styles/globals.css`；React Flow 画布同样跟随 `data-theme`。
 - 默认「自动」模式按系统本地时间切换：06:00–18:00 使用日间模式，其余时间使用夜间模式；应用运行期间定时检查并自动切换。
 - 「设置 → 外观」可手动选择 自动 / 日间 / 夜间，偏好保存在 SQLite 的 `app_settings`（键 `theme`），并镜像到 localStorage 以避免启动首帧闪烁。
+- 原生窗口标题栏、窗口底色与圆角外缘同步应用主题（启动时由 Rust 读取设置，主题切换时由前端调用窗口 API），避免系统深色模式与日间界面混搭时出现黑色标题栏或黑边。
