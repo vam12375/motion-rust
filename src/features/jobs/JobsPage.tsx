@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAppStore } from "../../app/store";
 import {
   jobsApi,
@@ -10,6 +10,7 @@ import {
 import { errorMessage, formatDateTime } from "../../shared/format";
 import { Button } from "../../shared/ui/Button";
 import { JobDetailDialog } from "./JobDetailDialog";
+import { actionFor, JobActionDialog, type JobAction, type JobActionResult } from "./JobActionDialog";
 import {
   JobsIcon,
   SearchIcon,
@@ -49,10 +50,6 @@ function isActiveStatus(status: string): boolean {
   return ["submitting", "running", "downloading", "cancel_requested"].includes(status);
 }
 
-function isRetryable(status: string): boolean {
-  return ["failed", "canceled", "unknown"].includes(status);
-}
-
 export function JobsPage() {
   const project = useAppStore((state) => state.currentProject);
   const projectId = project?.id ?? "";
@@ -72,7 +69,14 @@ export function JobsPage() {
   const [filter, setFilter] = useState<FilterKey>("all");
   const [detailId, setDetailId] = useState<string | null>(null);
   const [changingPause, setChangingPause] = useState(false);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState(new Set<string>());
+  const [action, setAction] = useState<JobAction | null>(null);
+  const [result, setResult] = useState<JobActionResult | null>(null);
+  const latestRequest = useRef(0);
+
+  useEffect(() => {
+    setSelectedIds(new Set());
+  }, [batchId, filter, query, projectId]);
 
   const clearFilters = () => {
     setFilter("all");
@@ -82,15 +86,17 @@ export function JobsPage() {
 
   const reload = useCallback(async () => {
     if (!projectId) return;
+    const request = ++latestRequest.current;
     try {
       const [jobList, status] = await Promise.all([jobsApi.list(projectId), jobsApi.status()]);
+      if (request !== latestRequest.current) return;
       setJobs(jobList);
       setQueue(status);
       setError(null);
     } catch (err) {
-      setError(errorMessage(err));
+      if (request === latestRequest.current) setError(errorMessage(err));
     } finally {
-      setLoading(false);
+      if (request === latestRequest.current) setLoading(false);
     }
   }, [projectId]);
 
@@ -173,28 +179,17 @@ export function JobsPage() {
     }
   };
 
-  const cancelJob = async (id: string) => {
-    setBusyId(id);
-    try {
-      await jobsApi.cancel(id);
-      await reload();
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusyId(null);
-    }
-  };
+  const selectable = visibleJobs.filter(actionFor);
+  const selected = selectable.filter((job) => selectedIds.has(job.id));
+  const retryable = selected.filter((job) => actionFor(job) === "retry");
+  const cancelable = selected.filter((job) => actionFor(job) === "cancel");
+  const allSelected = selectable.length > 0 && selected.length === selectable.length;
 
-  const retryJob = async (id: string) => {
-    setBusyId(id);
-    try {
-      await jobsApi.retry(id);
-      await reload();
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusyId(null);
-    }
+  const finish = async (result: JobActionResult) => {
+    setSelectedIds((ids) => new Set([...ids].filter((id) => !result.accepted.has(id))));
+    setResult(result);
+    await reload();
+    setAction(null);
   };
 
   return (
@@ -272,37 +267,90 @@ export function JobsPage() {
           />
         </div>
         <div className="overflow-clip rounded-xl border border-line bg-panel">
-          <div
-            className="sticky top-0 z-10 flex items-center gap-4 border-b border-line bg-panel px-4 xl:gap-6"
-            role="group"
-            aria-label="任务状态"
-          >
-            {FILTERS.map((item) => {
-              const active = filter === item.key;
-              return (
-                <button
-                  key={item.key}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => setFilter(item.key)}
-                  className={
-                    "relative flex h-12 cursor-pointer items-center gap-1.5 text-[13px] whitespace-nowrap transition-colors focus-visible:outline-offset-[-3px] " +
-                    (active ? "font-semibold text-accent" : "text-fg-muted hover:text-fg")
-                  }
-                >
-                  {item.label}
-                  <span
+          <div className="sticky top-0 z-10 bg-panel">
+            <div
+              className="flex items-center gap-4 border-b border-line bg-panel px-4 xl:gap-6"
+              role="group"
+              aria-label="任务状态"
+            >
+              {FILTERS.map((item) => {
+                const active = filter === item.key;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setFilter(item.key)}
                     className={
-                      "num min-w-5 rounded-md px-1.5 py-0.5 text-center text-[11px] leading-4 " +
-                      (active ? "bg-accent/10" : "bg-elevated/80 text-fg-muted")
+                      "relative flex h-12 cursor-pointer items-center gap-1.5 text-[13px] whitespace-nowrap transition-colors focus-visible:outline-offset-[-3px] " +
+                      (active ? "font-semibold text-accent" : "text-fg-muted hover:text-fg")
                     }
                   >
-                    {counts[item.key]}
-                  </span>
-                  {active && <span className="absolute inset-x-0 bottom-0 h-0.5 rounded-t bg-accent" />}
-                </button>
-              );
-            })}
+                    {item.label}
+                    <span
+                      className={
+                        "num min-w-5 rounded-md px-1.5 py-0.5 text-center text-[11px] leading-4 " +
+                        (active ? "bg-accent/10" : "bg-elevated/80 text-fg-muted")
+                      }
+                    >
+                      {counts[item.key]}
+                    </span>
+                    {active && (
+                      <span className="absolute inset-x-0 bottom-0 h-0.5 rounded-t bg-accent" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {selected.length > 0 && (
+              <div
+                className="flex items-center gap-2 border-b border-line bg-accent/[0.06] px-4 py-2"
+                role="group"
+                aria-label="批量操作"
+              >
+                <span className="num text-[13px] font-medium text-accent">
+                  已选 {selected.length} 个任务
+                </span>
+                <Button size="sm" variant="ghost" onClick={() => setSelectedIds(new Set())}>
+                  清空选择
+                </Button>
+                <Button
+                  size="sm"
+                  className="ml-auto"
+                  disabled={!retryable.length}
+                  onClick={() => setAction({ kind: "retry", jobs: retryable })}
+                >
+                  <RefreshIcon className="size-3.5" /> 批量重试（{retryable.length}）
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={!cancelable.length}
+                  onClick={() => setAction({ kind: "cancel", jobs: cancelable })}
+                >
+                  <XIcon className="size-3.5" /> 批量取消（{cancelable.length}）
+                </Button>
+              </div>
+            )}
+            {result && (
+              <div className="border-b border-line px-3 py-2">
+                <Feedback
+                  message={result.message}
+                  success={!result.errors.length}
+                  onDismiss={() => setResult(null)}
+                />
+                {result.errors.length > 0 && (
+                  <details className="mt-2 max-h-24 overflow-auto text-xs leading-5 text-fg-muted">
+                    <summary className="cursor-pointer">查看未处理原因</summary>
+                    {result.errors.map((message, index) => (
+                      <p key={index} className="wrap-anywhere">
+                        {message}
+                      </p>
+                    ))}
+                  </details>
+                )}
+              </div>
+            )}
           </div>
 
           {loading ? (
@@ -336,7 +384,23 @@ export function JobsPage() {
             <table className="w-full table-fixed text-left text-xs">
               <thead className="border-b border-line bg-base/65 text-fg-muted">
                 <tr className="h-10 [&>th]:font-medium">
-                  <th className="pl-4">提示词</th>
+                  <th className="w-11 pl-4">
+                    <input
+                      type="checkbox"
+                      checked={allSelected}
+                      disabled={!selectable.length}
+                      aria-label="全选当前可操作任务"
+                      title="全选当前列表中可取消或重试的任务"
+                      className="block size-4 cursor-pointer accent-accent disabled:cursor-default"
+                      ref={(input) => {
+                        if (input) input.indeterminate = selected.length > 0 && !allSelected;
+                      }}
+                      onChange={() =>
+                        setSelectedIds(new Set(allSelected ? [] : selectable.map((job) => job.id)))
+                      }
+                    />
+                  </th>
+                  <th>提示词</th>
                   <th className="w-[20%]">模型 / 参数</th>
                   <th className="w-22 xl:w-26">状态</th>
                   <th className="w-24 xl:w-32">进度</th>
@@ -347,6 +411,8 @@ export function JobsPage() {
               <tbody>
                 {visibleJobs.map((job) => {
                   const active = isActiveStatus(job.status);
+                  const kind = actionFor(job);
+                  const checked = !!kind && selectedIds.has(job.id);
                   const complete = job.status === "succeeded";
                   const progress = complete
                     ? 100
@@ -361,9 +427,29 @@ export function JobsPage() {
                   return (
                     <tr
                       key={job.id}
-                      className="border-b border-line transition-colors last:border-b-0 hover:bg-base/60"
+                      className={
+                        "border-b border-line transition-colors last:border-b-0 " +
+                        (checked ? "bg-accent/[0.055]" : "hover:bg-base/60")
+                      }
                     >
-                      <td className="px-4 py-3.5">
+                      <td className="pl-4">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={!kind}
+                          className="block size-4 cursor-pointer accent-accent disabled:cursor-default"
+                          aria-label={"选择任务 " + job.id.slice(0, 8)}
+                          onChange={() =>
+                            setSelectedIds((ids) => {
+                              const next = new Set(ids);
+                              if (checked) next.delete(job.id);
+                              else next.add(job.id);
+                              return next;
+                            })
+                          }
+                        />
+                      </td>
+                      <td className="py-3.5 pr-4">
                         <div className="flex items-center gap-3">
                           {job.outputAssetId && (
                             <AssetThumbnail
@@ -424,24 +510,22 @@ export function JobsPage() {
                       <td className="num text-fg-muted">{job.attemptCount} 次</td>
                       <td className="pr-3">
                         <div className="flex items-center justify-end gap-1">
-                          {(active || job.status === "queued") && (
+                          {kind === "cancel" && (
                             <button
                               type="button"
                               aria-label="取消任务"
-                              disabled={busyId === job.id || job.status === "cancel_requested"}
-                              onClick={() => void cancelJob(job.id)}
+                              onClick={() => setAction({ kind, jobs: [job] })}
                               className="icon-button hover:bg-danger/10 hover:text-danger"
                               title="取消任务"
                             >
                               <XIcon className="size-3.5" />
                             </button>
                           )}
-                          {isRetryable(job.status) && (
+                          {kind === "retry" && (
                             <button
                               type="button"
                               aria-label="重试任务"
-                              disabled={busyId === job.id}
-                              onClick={() => void retryJob(job.id)}
+                              onClick={() => setAction({ kind, jobs: [job] })}
                               className="icon-button hover:bg-accent/10 hover:text-accent"
                               title="重试任务"
                             >
@@ -461,10 +545,19 @@ export function JobsPage() {
           )}
         </div>
       </section>
+      {action && (
+        <JobActionDialog
+          action={action}
+          currentJobs={jobs}
+          onClose={() => setAction(null)}
+          onFinish={finish}
+        />
+      )}
       {detailId && (
         <JobDetailDialog
           key={detailId}
           jobId={detailId}
+          providerName={providerName}
           status={jobs.find((job) => job.id === detailId)?.status}
           onClose={() => setDetailId(null)}
         />

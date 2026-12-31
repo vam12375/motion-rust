@@ -10,10 +10,12 @@ import { Feedback } from "./ProductionUI";
 
 export function JobDetailDialog({
   jobId,
+  providerName,
   status,
   onClose,
 }: {
   jobId: string;
+  providerName: (id: string) => string;
   status?: string;
   onClose: () => void;
 }) {
@@ -77,7 +79,7 @@ export function JobDetailDialog({
             )}
             <div className="min-w-0 flex-1">
               <p className="font-medium wrap-anywhere text-fg">
-                {job.providerId} · {job.model}
+                {providerName(job.providerId)} · {job.model}
               </p>
               <p className="meta-text mt-1 text-fg-subtle" title={job.id}>
                 {job.id.slice(0, 8)} · 尝试 {job.attemptCount} 次
@@ -112,6 +114,10 @@ export function JobDetailDialog({
               <dt className="field-label">创建时间</dt>
               <dd className="num mt-1 text-fg-muted">{formatDateTime(job.createdAt)}</dd>
             </div>
+            {typeof job.params.referenceAssetId === "string" && <div className="col-span-2">
+              <dt className="field-label">首帧素材 ID</dt>
+              <dd className="mt-1 font-mono break-all text-fg-muted">{job.params.referenceAssetId}</dd>
+            </div>}
             <div>
               <dt className="field-label">远端任务 ID</dt>
               <dd className="mt-1 font-mono text-[11px] break-all text-fg-muted">
