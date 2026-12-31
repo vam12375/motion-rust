@@ -2,23 +2,28 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useAppStore } from "../../app/store";
 import {
   jobsApi,
-  onJobsChanged,
   onQueueChanged,
   type Job,
-  type JobDetail,
   type ProviderInfo,
   type QueueStatus,
 } from "../../shared/bridge/jobs";
 import { errorMessage, formatDateTime } from "../../shared/format";
 import { Button } from "../../shared/ui/Button";
-import { Dialog } from "../../shared/ui/Dialog";
+import { JobDetailDialog } from "./JobDetailDialog";
 import {
   JobsIcon,
+  SearchIcon,
+  PlusIcon,
+  VideoIcon,
   PauseIcon,
   PlayIcon,
   RefreshIcon,
   XIcon,
 } from "../../shared/ui/icons";
+import { AssetThumbnail } from "../../shared/ui/AssetThumbnail";
+import { useJobUpdates } from "./useJobUpdates";
+import { Feedback, ListPlaceholder } from "./ProductionUI";
+import { SearchInput } from "../../shared/ui/LibraryControls";
 import { StatusBadge } from "../../shared/ui/StatusBadge";
 
 type FilterKey = "all" | "active" | "succeeded" | "failed" | "canceled" | "unknown";
@@ -35,9 +40,7 @@ const FILTERS: { key: FilterKey; label: string }[] = [
 function matchesFilter(job: Job, filter: FilterKey): boolean {
   if (filter === "all") return true;
   if (filter === "active") {
-    return ["queued", "submitting", "running", "downloading", "cancel_requested"].includes(
-      job.status,
-    );
+    return ["queued", "submitting", "running", "downloading", "cancel_requested"].includes(job.status);
   }
   return job.status === filter;
 }
@@ -50,176 +53,37 @@ function isRetryable(status: string): boolean {
   return ["failed", "canceled", "unknown"].includes(status);
 }
 
-function JobDetailDialog({
-  jobId,
-  onClose,
-}: {
-  jobId: string | null;
-  onClose: () => void;
-}) {
-  const [detail, setDetail] = useState<JobDetail | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    if (!jobId) return;
-    setLoading(true);
-    setError(null);
-    try {
-      setDetail(await jobsApi.detail(jobId));
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [jobId]);
-
-  useEffect(() => {
-    setDetail(null);
-    if (jobId) void load();
-  }, [jobId, load]);
-
-  const job = detail?.job;
-
-  return (
-    <Dialog
-      open={jobId !== null}
-      title="任务详情"
-      description={job ? `${job.providerId} · ${job.model}` : undefined}
-      onClose={onClose}
-      widthClass="max-w-2xl"
-      footer={
-        <>
-          <Button variant="ghost" size="sm" onClick={() => void load()} disabled={loading}>
-            <RefreshIcon className="h-3.5 w-3.5" />
-            刷新
-          </Button>
-          <Button variant="primary" onClick={onClose}>
-            关闭
-          </Button>
-        </>
-      }
-    >
-      {error ? <p className="text-xs text-danger">{error}</p> : null}
-      {!detail && !error ? (
-        <div className="py-8 text-center text-xs text-fg-subtle">正在载入任务详情…</div>
-      ) : null}
-      {job ? (
-        <div className="max-h-[60vh] space-y-4 overflow-y-auto pr-1">
-          <div className="flex items-center justify-between gap-3">
-            <StatusBadge status={job.status} />
-            <span className="meta-text num text-fg-subtle">
-              {job.id.slice(0, 8)} · 尝试 {job.attemptCount} 次
-            </span>
-          </div>
-
-          <div className="rounded-xl border border-line bg-base/60 p-3.5">
-            <div className="eyebrow">Prompt</div>
-            <p className="mt-2 whitespace-pre-wrap text-xs leading-relaxed text-fg-muted">
-              {job.prompt}
-            </p>
-            {job.negativePrompt ? (
-              <p className="mt-2 text-[11px] text-fg-subtle">
-                负向：{job.negativePrompt}
-              </p>
-            ) : null}
-          </div>
-
-          <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-xs">
-            <div>
-              <dt className="field-label">时长 / 画幅</dt>
-              <dd className="num mt-1 text-fg-muted">
-                {String(job.params.durationSeconds ?? "—")}s ·{" "}
-                {String(job.params.aspectRatio ?? "—")}
-              </dd>
-            </div>
-            <div>
-              <dt className="field-label">创建时间</dt>
-              <dd className="num mt-1 text-fg-muted">{formatDateTime(job.createdAt)}</dd>
-            </div>
-            <div>
-              <dt className="field-label">远端任务 ID</dt>
-              <dd className="mt-1 font-mono text-[11px] break-all text-fg-muted">
-                {job.remoteTaskId ?? "—"}
-              </dd>
-            </div>
-            <div>
-              <dt className="field-label">输出文件</dt>
-              <dd className="mt-1 font-mono text-[11px] break-all text-fg-muted">
-                {job.outputPath ?? "—"}
-              </dd>
-            </div>
-          </dl>
-
-          {job.errorMessage ? (
-            <div
-              role="alert"
-              className="rounded-xl border border-danger/40 bg-danger/10 p-3.5 text-xs leading-relaxed text-danger"
-            >
-              <span className="font-mono text-[11px] opacity-80">
-                {job.errorType ?? "error"} ·{" "}
-              </span>
-              {job.errorMessage}
-            </div>
-          ) : null}
-
-          <div>
-            <div className="eyebrow">Attempts / 尝试记录</div>
-            {detail.attempts.length === 0 ? (
-              <p className="mt-2 text-xs text-fg-subtle">尚未开始执行</p>
-            ) : (
-              <div className="mt-2 overflow-hidden rounded-xl border border-line bg-base/50">
-                {detail.attempts.map((attempt) => (
-                  <div
-                    key={attempt.id}
-                    className="flex items-start justify-between gap-3 border-b border-line/70 px-3.5 py-2.5 text-[11px] leading-relaxed last:border-b-0"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-mono text-fg-muted">
-                        #{attempt.attemptNo} · {attempt.status}
-                        {attempt.errorMessage ? (
-                          <span className="ml-2 text-danger">{attempt.errorMessage}</span>
-                        ) : null}
-                      </div>
-                      <div className="num mt-0.5 font-mono text-[11px] text-fg-subtle">
-                        {formatDateTime(attempt.startedAt)}
-                        {attempt.finishedAt ? ` → ${formatDateTime(attempt.finishedAt)}` : ""}
-                      </div>
-                    </div>
-                    <span className="shrink-0 font-mono text-[11px] text-fg-subtle">
-                      {attempt.providerJobId?.slice(0, 18) ?? ""}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      ) : null}
-    </Dialog>
-  );
-}
-
 export function JobsPage() {
   const project = useAppStore((state) => state.currentProject);
   const projectId = project?.id ?? "";
 
-  const [jobs, setJobs] = useState<Job[]>([]);
+  const setSection = useAppStore((state) => state.setSection);
+  const [query, setQuery] = useState("");
+  const batchId = useAppStore((state) => state.jobsBatchId);
+  const [jobList, setJobs] = useState<Job[]>([]);
+  const jobs = useMemo(
+    () => (batchId ? jobList.filter((job) => job.batchId === batchId) : jobList),
+    [jobList, batchId],
+  );
   const [queue, setQueue] = useState<QueueStatus>({ paused: false, active: 0, queued: 0 });
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<FilterKey>("all");
   const [detailId, setDetailId] = useState<string | null>(null);
+  const [changingPause, setChangingPause] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+
+  const clearFilters = () => {
+    setFilter("all");
+    setQuery("");
+    if (batchId) setSection("jobs");
+  };
 
   const reload = useCallback(async () => {
     if (!projectId) return;
     try {
-      const [jobList, status] = await Promise.all([
-        jobsApi.list(projectId),
-        jobsApi.status(),
-      ]);
+      const [jobList, status] = await Promise.all([jobsApi.list(projectId), jobsApi.status()]);
       setJobs(jobList);
       setQueue(status);
       setError(null);
@@ -232,29 +96,13 @@ export function JobsPage() {
 
   useEffect(() => {
     let disposed = false;
-    let unJobs: (() => void) | null = null;
     let unQueue: (() => void) | null = null;
-    let reloadTimer: number | null = null;
     setLoading(true);
     void reload();
     jobsApi
       .providers()
       .then((list) => {
         if (!disposed) setProviders(list);
-      })
-      .catch(() => {});
-    onJobsChanged((payload) => {
-      if (payload.projectId !== projectId) return;
-      // 进度事件较密集，合并到一次刷新。
-      if (reloadTimer !== null) return;
-      reloadTimer = window.setTimeout(() => {
-        reloadTimer = null;
-        if (!disposed) void reload();
-      }, 250);
-    })
-      .then((fn) => {
-        if (disposed) fn();
-        else unJobs = fn;
       })
       .catch(() => {});
     onQueueChanged((status) => {
@@ -267,11 +115,11 @@ export function JobsPage() {
       .catch(() => {});
     return () => {
       disposed = true;
-      if (reloadTimer !== null) window.clearTimeout(reloadTimer);
-      if (unJobs) unJobs();
       if (unQueue) unQueue();
     };
   }, [projectId, reload]);
+
+  useJobUpdates(projectId, reload);
 
   const providerName = useMemo(() => {
     const map = new Map(providers.map((provider) => [provider.id, provider.displayName]));
@@ -297,17 +145,31 @@ export function JobsPage() {
     return result;
   }, [jobs]);
 
-  const visibleJobs = useMemo(
-    () => jobs.filter((job) => matchesFilter(job, filter)),
-    [jobs, filter],
-  );
+  const visibleJobs = useMemo(() => {
+    const normalized = query.trim().toLowerCase();
+    return jobs.filter((job) => {
+      if (!matchesFilter(job, filter)) return false;
+      if (!normalized) return true;
+      return [
+        job.prompt,
+        job.model,
+        job.id,
+        job.batchId,
+        job.remoteTaskId,
+        providerName(job.providerId),
+      ].some((value) => value?.toLowerCase().includes(normalized));
+    });
+  }, [jobs, filter, providerName, query]);
 
   const togglePause = async () => {
+    setChangingPause(true);
     try {
       const status = await jobsApi.pause(!queue.paused);
       setQueue(status);
     } catch (err) {
       setError(errorMessage(err));
+    } finally {
+      setChangingPause(false);
     }
   };
 
@@ -336,222 +198,259 @@ export function JobsPage() {
   };
 
   return (
-    <div className="mx-auto max-w-[1180px] px-8 py-8">
-      <div className="flex items-end justify-between gap-4 border-b border-line pb-6">
-        <div>
-          <div className="eyebrow">Jobs</div>
-          <h2 className="mt-3 font-display text-5xl italic leading-none tracking-tight text-fg">
-            Queue
-          </h2>
-          <p className="mt-3 max-w-xl text-sm text-fg-muted">
-            统一查看排队、提交、运行、下载与失败状态。任务持久化在 SQLite 中，应用重启后会恢复可查询的远端任务。
-          </p>
+    <div className="mx-auto max-w-[1600px] space-y-5 px-5 py-6 xl:px-7">
+      <section
+        aria-label="全局任务队列"
+        className="flex items-center gap-4 rounded-xl border border-line bg-panel px-5 py-4 xl:gap-6"
+      >
+        <div className="flex shrink-0 items-center gap-3">
+          <span className="grid size-10 place-items-center rounded-xl bg-accent/[0.09] text-accent">
+            <JobsIcon className="size-5" />
+          </span>
+          <div>
+            <h2 className="text-sm font-semibold text-fg">全局队列</h2>
+            <div role="status" className="mt-1 flex items-center gap-1.5 text-xs text-fg-muted">
+              <span
+                className={"size-1.5 rounded-full " + (queue.paused ? "bg-fg-subtle" : "bg-success")}
+              />
+              {queue.paused ? "已暂停派发" : "自动派发中"}
+            </div>
+          </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="h-8 w-px bg-line" aria-hidden="true" />
+        <dl className="flex gap-6 xl:gap-10">
+          <div className="flex items-baseline gap-2">
+            <dt className="text-[13px] text-fg-muted">运行中</dt>
+            <dd className="num text-xl font-semibold text-fg">{queue.active}</dd>
+          </div>
+          <div className="flex items-baseline gap-2">
+            <dt className="text-[13px] text-fg-muted">排队等待</dt>
+            <dd className="num text-xl font-semibold text-fg">{queue.queued}</dd>
+          </div>
+        </dl>
+        <div className="ml-auto flex items-center gap-2">
+          <Button variant="ghost" onClick={() => void reload()}>
+            <RefreshIcon className="size-4" /> 刷新
+          </Button>
           <Button
             variant={queue.paused ? "primary" : "secondary"}
-            size="sm"
+            disabled={changingPause || loading}
             onClick={() => void togglePause()}
+            title={
+              queue.paused
+                ? "继续派发所有项目的排队任务"
+                : "暂停所有项目的新任务派发，运行中的任务会继续"
+            }
           >
-            {queue.paused ? (
-              <PlayIcon className="h-3.5 w-3.5" />
-            ) : (
-              <PauseIcon className="h-3.5 w-3.5" />
-            )}
+            {queue.paused ? <PlayIcon className="size-4" /> : <PauseIcon className="size-4" />}
             {queue.paused ? "继续派发" : "暂停派发"}
           </Button>
-          <Button variant="secondary" size="sm" onClick={() => void reload()}>
-            <RefreshIcon className="h-3.5 w-3.5" />
-            刷新
-          </Button>
         </div>
-      </div>
+      </section>
 
-      {error ? (
-        <div
-          role="alert"
-          className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-danger/40 bg-danger/10 px-4 py-2.5 text-xs text-danger"
-        >
-          <span>{error}</span>
-          <button
-            type="button"
-            aria-label="关闭错误提示"
-            className="cursor-pointer opacity-70 hover:opacity-100"
-            onClick={() => setError(null)}
-          >
-            <XIcon className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      ) : null}
+      {error && <Feedback message={error} onDismiss={() => setError(null)} />}
 
-      <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <div className="rounded-2xl border border-line bg-panel px-4 py-3.5">
-          <div className="field-label">队列活跃</div>
-          <div className="mt-1.5 flex items-baseline gap-2">
-            <span className="num font-display text-3xl leading-none text-accent">{queue.active}</span>
-            <span className="text-[11px] text-fg-subtle">
-              {queue.paused ? "已暂停派发" : "运行中"}
-            </span>
-          </div>
-        </div>
-        <div className="rounded-2xl border border-line bg-panel px-4 py-3.5">
-          <div className="field-label">排队等待</div>
-          <div className="num mt-1.5 font-display text-3xl leading-none text-fg">{queue.queued}</div>
-        </div>
-        <div className="rounded-2xl border border-line bg-panel px-4 py-3.5">
-          <div className="field-label">已完成</div>
-          <div className="num mt-1.5 font-display text-3xl leading-none text-success">
-            {counts.succeeded}
-          </div>
-        </div>
-        <div className="rounded-2xl border border-line bg-panel px-4 py-3.5">
-          <div className="field-label">失败 / 待确认</div>
-          <div className="num mt-1.5 font-display text-3xl leading-none text-danger">
-            {counts.failed + counts.unknown}
-          </div>
-        </div>
-      </div>
-
-      <div className="mt-6 flex flex-wrap items-center gap-1.5">
-        {FILTERS.map((item) => {
-          const active = filter === item.key;
-          return (
+      <section aria-label="当前项目任务">
+        <div className="mb-3.5 flex items-center justify-between gap-4">
+          <h2 className="text-[15px] font-semibold text-fg">项目任务</h2>
+          {batchId && (
             <button
-              key={item.key}
               type="button"
-              aria-pressed={active}
-              onClick={() => setFilter(item.key)}
-              className={`num cursor-pointer rounded-full border px-3 py-1.5 text-xs transition-colors ${
-                active
-                  ? "border-accent/70 bg-accent/10 text-accent"
-                  : "border-line bg-panel text-fg-muted hover:border-line-strong hover:text-fg"
-              }`}
+              onClick={clearFilters}
+              aria-label="清除批次筛选"
+              title={batchId}
+              className="flex cursor-pointer items-center gap-1.5 rounded-md bg-accent/10 px-2 py-1 text-xs text-accent hover:bg-accent/15"
             >
-              {item.label}
-              <span
-                className={`ml-1.5 font-mono text-[11px] ${active ? "text-accent/80" : "text-fg-subtle"}`}
-              >
-                {counts[item.key]}
-              </span>
+              批次 {batchId.slice(0, 6)} <XIcon className="size-3.5" />
             </button>
-          );
-        })}
-      </div>
-
-      {loading ? (
-        <div className="mt-6 rounded-2xl border border-line bg-panel px-6 py-12 text-center text-xs text-fg-subtle">
-          正在载入任务…
+          )}
+          <SearchInput
+            value={query}
+            onChange={setQuery}
+            className="ml-auto w-60"
+            placeholder="搜索提示词、模型或任务 ID"
+          />
         </div>
-      ) : visibleJobs.length === 0 ? (
-        <div className="mt-6 grid-paper flex flex-col items-center rounded-2xl border border-dashed border-line-strong px-8 py-16 text-center">
-          <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-accent/30 bg-accent/10 text-accent">
-            <JobsIcon className="h-6 w-6" />
+        <div className="overflow-clip rounded-xl border border-line bg-panel">
+          <div
+            className="sticky top-0 z-10 flex items-center gap-4 border-b border-line bg-panel px-4 xl:gap-6"
+            role="group"
+            aria-label="任务状态"
+          >
+            {FILTERS.map((item) => {
+              const active = filter === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setFilter(item.key)}
+                  className={
+                    "relative flex h-12 cursor-pointer items-center gap-1.5 text-[13px] whitespace-nowrap transition-colors focus-visible:outline-offset-[-3px] " +
+                    (active ? "font-semibold text-accent" : "text-fg-muted hover:text-fg")
+                  }
+                >
+                  {item.label}
+                  <span
+                    className={
+                      "num min-w-5 rounded-md px-1.5 py-0.5 text-center text-[11px] leading-4 " +
+                      (active ? "bg-accent/10" : "bg-elevated/80 text-fg-muted")
+                    }
+                  >
+                    {counts[item.key]}
+                  </span>
+                  {active && <span className="absolute inset-x-0 bottom-0 h-0.5 rounded-t bg-accent" />}
+                </button>
+              );
+            })}
           </div>
-          <h3 className="mt-4 text-base font-semibold text-fg">
-            {jobs.length === 0 ? "还没有生成任务" : "该筛选条件下没有任务"}
-          </h3>
-          <p className="mt-2 max-w-sm text-xs leading-relaxed text-fg-muted">
-            {jobs.length === 0
-              ? "到「分镜」勾选镜头提交批次，或在「批量生成」填写提示词创建批次。"
-              : "切换筛选条件查看其他状态的任务。"}
-          </p>
-        </div>
-      ) : (
-        <div className="mt-4 overflow-hidden rounded-2xl border border-line bg-panel">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-line text-[11px] tracking-[0.02em] text-fg-subtle">
-                  <th className="w-24 px-4 py-3 font-medium">状态</th>
-                  <th className="min-w-[260px] px-3 py-3 font-medium">提示词</th>
-                  <th className="w-36 px-3 py-3 font-medium">模型 / 参数</th>
-                  <th className="w-28 px-3 py-3 font-medium">进度</th>
-                  <th className="w-16 px-3 py-3 font-medium">尝试</th>
-                  <th className="w-32 px-4 py-3 text-right font-medium">操作</th>
+
+          {loading ? (
+            <p role="status" className="py-16 text-center text-[13px] text-fg-muted">
+              正在载入任务…
+            </p>
+          ) : !visibleJobs.length ? (
+            <div className="flex min-h-[min(43vh,400px)] items-center justify-center">
+              {!jobList.length && !batchId ? (
+                <ListPlaceholder
+                  icon={<JobsIcon className="size-6" />}
+                  title="还没有生成任务"
+                  description="提交分镜或批次后，可以在这里跟踪每个视频的生成进度。"
+                >
+                  <Button onClick={() => setSection("storyboard")}>前往分镜</Button>
+                  <Button variant="primary" onClick={() => setSection("batch")}>
+                    <PlusIcon className="size-4" /> 新建批次
+                  </Button>
+                </ListPlaceholder>
+              ) : (
+                <ListPlaceholder
+                  icon={<SearchIcon className="size-6" />}
+                  title="没有匹配的任务"
+                  description="尝试其他关键词或任务状态。"
+                >
+                  <Button onClick={clearFilters}>清除筛选</Button>
+                </ListPlaceholder>
+              )}
+            </div>
+          ) : (
+            <table className="w-full table-fixed text-left text-xs">
+              <thead className="border-b border-line bg-base/65 text-fg-muted">
+                <tr className="h-10 [&>th]:font-medium">
+                  <th className="pl-4">提示词</th>
+                  <th className="w-[20%]">模型 / 参数</th>
+                  <th className="w-22 xl:w-26">状态</th>
+                  <th className="w-24 xl:w-32">进度</th>
+                  <th className="w-14">尝试</th>
+                  <th className="w-28 pr-5 text-right">操作</th>
                 </tr>
               </thead>
               <tbody>
                 {visibleJobs.map((job) => {
                   const active = isActiveStatus(job.status);
+                  const complete = job.status === "succeeded";
+                  const progress = complete
+                    ? 100
+                    : Math.round(Math.max(0, Math.min(1, job.progress)) * 100);
+                  const meta = [
+                    providerName(job.providerId),
+                    formatDateTime(job.createdAt),
+                    job.batchId && "批次 " + job.batchId.slice(0, 6),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
                   return (
-                    <tr key={job.id} className="border-b border-line/70 last:border-b-0 hover:bg-base/40">
-                      <td className="px-4 py-3 align-top">
-                        <StatusBadge status={job.status} />
-                      </td>
-                      <td className="max-w-0 px-3 py-3 align-top">
-                        <div className="line-clamp-2 text-fg">{job.prompt}</div>
-                        <div className="meta-text num mt-1 truncate text-fg-subtle">
-                          {providerName(job.providerId)} · {formatDateTime(job.createdAt)}
-                          {job.batchId ? ` · 批次 ${job.batchId.slice(0, 6)}` : ""}
-                        </div>
-                        {job.errorMessage ? (
-                          <div className="mt-1 line-clamp-1 text-[11px] text-danger">
-                            {job.errorMessage}
+                    <tr
+                      key={job.id}
+                      className="border-b border-line transition-colors last:border-b-0 hover:bg-base/60"
+                    >
+                      <td className="px-4 py-3.5">
+                        <div className="flex items-center gap-3">
+                          {job.outputAssetId && (
+                            <AssetThumbnail
+                              key={job.outputAssetId}
+                              asset={{ id: job.outputAssetId, name: "生成结果" }}
+                              className="h-10 w-16 shrink-0 rounded-md border border-line bg-base text-fg-subtle"
+                              fallback={<VideoIcon className="size-4" />}
+                            />
+                          )}
+                          <div className="min-w-0">
+                            <p
+                              className="line-clamp-2 text-[13px] leading-5 wrap-anywhere text-fg"
+                              title={job.prompt}
+                            >
+                              {job.prompt}
+                            </p>
+                            <div className="num mt-1 truncate text-fg-subtle" title={meta}>
+                              {meta}
+                            </div>
+                            {job.errorMessage && (
+                              <div className="mt-1 truncate text-danger" title={job.errorMessage}>
+                                {job.errorMessage}
+                              </div>
+                            )}
                           </div>
-                        ) : null}
+                        </div>
                       </td>
-                      <td className="px-3 py-3 align-top">
-                        <div className="meta-text truncate text-fg-muted">{job.model}</div>
-                        <div className="meta-text num mt-1 text-fg-subtle">
+                      <td className="pr-4">
+                        <div className="truncate text-[13px] text-fg" title={job.model}>
+                          {job.model}
+                        </div>
+                        <div className="num mt-1 truncate text-fg-subtle">
                           {String(job.params.durationSeconds ?? "—")}s ·{" "}
                           {String(job.params.aspectRatio ?? "—")}
                         </div>
                       </td>
-                      <td className="px-3 py-3 align-top">
-                        {active ? (
-                          <div>
-                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-base">
+                      <td>
+                        <StatusBadge status={job.status} />
+                      </td>
+                      <td className="pr-5">
+                        {active || complete ? (
+                          <div role="progressbar" aria-label="生成进度" aria-valuenow={progress}>
+                            <span className="num text-fg-muted">{progress}%</span>
+                            <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-elevated">
                               <span
-                                className="block h-full rounded-full bg-accent transition-[width] duration-500"
-                                style={{
-                                  width: `${Math.round(Math.max(0.04, Math.min(1, job.progress)) * 100)}%`,
-                                }}
+                                className={
+                                  "block h-full rounded-full transition-[width] duration-300 " +
+                                  (complete ? "bg-success" : "bg-accent")
+                                }
+                                style={{ width: progress + "%" }}
                               />
-                            </div>
-                            <div className="meta-text num mt-1 text-fg-subtle">
-                              {Math.round(job.progress * 100)}%
                             </div>
                           </div>
                         ) : (
-                          <span className="meta-text text-fg-subtle">—</span>
+                          <span className="text-fg-subtle">—</span>
                         )}
                       </td>
-                      <td className="num px-3 py-3 align-top font-mono text-[11px] text-fg-muted">
-                        {job.attemptCount}
-                      </td>
-                      <td className="px-4 py-3 align-top">
+                      <td className="num text-fg-muted">{job.attemptCount} 次</td>
+                      <td className="pr-3">
                         <div className="flex items-center justify-end gap-1">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => setDetailId(job.id)}
-                          >
-                            详情
-                          </Button>
-                          {active || job.status === "queued" ? (
+                          {(active || job.status === "queued") && (
                             <button
                               type="button"
                               aria-label="取消任务"
-                              disabled={busyId === job.id}
+                              disabled={busyId === job.id || job.status === "cancel_requested"}
                               onClick={() => void cancelJob(job.id)}
-                              className="cursor-pointer rounded-full p-1.5 text-fg-subtle transition-colors hover:bg-elevated hover:text-danger disabled:opacity-40"
+                              className="icon-button hover:bg-danger/10 hover:text-danger"
                               title="取消任务"
                             >
-                              <XIcon className="h-3.5 w-3.5" />
+                              <XIcon className="size-3.5" />
                             </button>
-                          ) : null}
-                          {isRetryable(job.status) ? (
+                          )}
+                          {isRetryable(job.status) && (
                             <button
                               type="button"
                               aria-label="重试任务"
                               disabled={busyId === job.id}
                               onClick={() => void retryJob(job.id)}
-                              className="cursor-pointer rounded-full p-1.5 text-fg-subtle transition-colors hover:bg-elevated hover:text-accent disabled:opacity-40"
+                              className="icon-button hover:bg-accent/10 hover:text-accent"
                               title="重试任务"
                             >
-                              <RefreshIcon className="h-3.5 w-3.5" />
+                              <RefreshIcon className="size-3.5" />
                             </button>
-                          ) : null}
+                          )}
+                          <Button variant="ghost" size="sm" onClick={() => setDetailId(job.id)}>
+                            详情
+                          </Button>
                         </div>
                       </td>
                     </tr>
@@ -559,11 +458,17 @@ export function JobsPage() {
                 })}
               </tbody>
             </table>
-          </div>
+          )}
         </div>
+      </section>
+      {detailId && (
+        <JobDetailDialog
+          key={detailId}
+          jobId={detailId}
+          status={jobs.find((job) => job.id === detailId)?.status}
+          onClose={() => setDetailId(null)}
+        />
       )}
-
-      <JobDetailDialog jobId={detailId} onClose={() => setDetailId(null)} />
     </div>
   );
 }
